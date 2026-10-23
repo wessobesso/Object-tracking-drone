@@ -53,6 +53,11 @@ void custom_detection_get_centers(camera_center_point_t *green,
                                   camera_center_point_t *laser);
 void custom_detection_process(const uint16_t *pixels, int width, int height,
                               camera_detection_summary_t *summary);
+// Packed test views of the same color tests the detector uses. One bit per
+// pixel, row-major, bit 0 of each byte first. Green is the green test; laser
+// is the bright low-saturation test, not a red mask.
+void custom_detection_write_masks(const uint16_t *pixels, int pixel_count,
+                                  uint8_t *green_bits, uint8_t *laser_bits);
 const uint16_t *custom_detection_get_sampled_frame(int *width, int *height);
 
 #ifdef __cplusplus

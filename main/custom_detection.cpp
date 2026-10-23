@@ -174,6 +174,24 @@ extern "C" void custom_detection_get_centers(camera_center_point_t *green,
     if (laser) *laser = laser_center;
 }
 
+extern "C" void custom_detection_write_masks(const uint16_t *pixels, int pixel_count,
+                                             uint8_t *green_bits, uint8_t *laser_bits)
+{
+    if (!green_bits || !laser_bits || pixel_count <= 0) return;
+    const int bytes = (pixel_count + 7) / 8;
+    memset(green_bits, 0, (size_t)bytes);
+    memset(laser_bits, 0, (size_t)bytes);
+    if (!pixels || !color_lut) return;
+    for (int i = 0; i < pixel_count; ++i) {
+        const uint8_t flags = color_lut[pixels[i]];
+        if ((flags & (custom_cv::COLOR_GREEN | custom_cv::COLOR_LASER)) == 0) continue;
+        const uint8_t bit = (uint8_t)(1u << (i & 7));
+        const int byte = i >> 3;
+        if (flags & custom_cv::COLOR_GREEN) green_bits[byte] |= bit;
+        if (flags & custom_cv::COLOR_LASER) laser_bits[byte] |= bit;
+    }
+}
+
 extern "C" const uint16_t *custom_detection_get_sampled_frame(int *width, int *height)
 {
     if (width) *width = sample_width;

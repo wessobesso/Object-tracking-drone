@@ -35,7 +35,8 @@ constexpr size_t PREVIEW_BYTES = STREAM_WIDTH * STREAM_HEIGHT * sizeof(uint16_t)
 // radio can keep up, and luma stays at the full 200x148 sample.
 constexpr int JPEG_QUALITY = 85;
 constexpr size_t MAX_JPEG_BYTES = 48 * 1024;
-constexpr size_t PACKET_BYTES = HEADER_BYTES + MAX_JPEG_BYTES;
+constexpr size_t MASK_BYTES = (STREAM_WIDTH * STREAM_HEIGHT + 7) / 8;
+constexpr size_t PACKET_BYTES = HEADER_BYTES + MAX_JPEG_BYTES + MASK_BYTES * 2;
 
 SemaphoreHandle_t frame_mutex;
 SemaphoreHandle_t frame_ready;
@@ -72,18 +73,25 @@ void wifi_event_log(void *, esp_event_base_t base, int32_t id, void *data)
 
 const char INDEX_HTML[] = R"HTML(<!doctype html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Green Laser Camera</title><style>
-body{margin:0;background:#111;color:#eee;font:16px system-ui;text-align:center}header{padding:12px}h1{font-size:1.25rem;margin:0 0 4px}#status{color:#9fd39f;font-size:.9rem}canvas{width:min(94vw,800px);height:auto;border:1px solid #555;background:#000}p{color:#aaa;font-size:.85rem}
-</style></head><body><header><h1>Green Laser Camera</h1><div id="status">Connecting to ESP32…</div></header>
-<canvas id="view"></canvas><p>Live CIF view with detection overlays</p>
+<title>ESP32 Camera Feed</title><style>
+body{margin:0;background:#111;color:#eee;font:16px system-ui}header{padding:16px 12px 10px;text-align:center}h1{font-size:1.35rem;font-weight:600;margin:0}#stage{display:flex;justify-content:center;align-items:flex-start;gap:14px;padding:4px 16px 0}#view{width:min(760px,calc(100vw - 300px));height:auto;border:1px solid #3c3c3c;background:#000;display:block}#stats{width:240px;flex:0 0 240px;border:1px solid #3c3c3c;background:#1a1a1a;color:#9fd39f;border-radius:6px;padding:10px 12px;font:14px ui-monospace,SFMono-Regular,monospace;text-align:left;line-height:1.6}#masks{display:flex;justify-content:center;align-items:flex-start;gap:28px;padding:18px 16px 28px;flex-wrap:wrap}.mask{display:flex;flex-direction:column;align-items:center;gap:6px}.mask canvas{width:min(36vw,280px);height:auto;border:1px solid #3c3c3c;background:#000;image-rendering:pixelated}.mask div{color:#aaa;font-size:.85rem}
+</style></head><body><header><h1>ESP32 Camera Feed</h1></header>
+<div id="stage"><canvas id="view"></canvas><div id="stats"></div></div>
+<div id="masks"><div class="mask"><canvas id="greenmask"></canvas><div>Green mask</div></div><div class="mask"><canvas id="lasermask"></canvas><div>Laser mask</div></div></div>
 <script>
-const canvas=document.getElementById('view'),ctx=canvas.getContext('2d',{alpha:false}),status=document.getElementById('status');
-let last=performance.now(),shown=0;
+const canvas=document.getElementById('view'),ctx=canvas.getContext('2d',{alpha:false}),stats=document.getElementById('stats');
+const greenCanvas=document.getElementById('greenmask'),laserCanvas=document.getElementById('lasermask');
+const greenCtx=greenCanvas.getContext('2d',{alpha:false}),laserCtx=laserCanvas.getContext('2d',{alpha:false});
+let last=performance.now(),shown=0,fpsText='— display FPS',greenImg=null,laserImg=null;
 function u16(v,o){return v.getUint16(o,true)}
 function dot(x,y,color){ctx.fillStyle=color;ctx.fillRect(x,y,2,2);}
 function rect(v,o,color,label,dotColor){const x=u16(v,o),y=u16(v,o+2),w=u16(v,o+4),h=u16(v,o+6);if(!(w&&h))return;ctx.strokeStyle=color;ctx.lineWidth=2;ctx.strokeRect(x+.5,y+.5,w,h);ctx.fillStyle=color;ctx.font='9px monospace';ctx.fillText(label,x+2,Math.max(9,y-2));dot(x+((w-1)>>1),y+((h-1)>>1),dotColor);}
+function drawMask(el,ictx,img,bytes,w,h,r,g,b){if(el.width!==w||el.height!==h){el.width=w;el.height=h;img=null;}if(!img)img=ictx.createImageData(w,h);const d=img.data,n=w*h;for(let i=0;i<n;i++){const on=(bytes[i>>3]>>(i&7))&1,o=i*4;d[o]=on?r:0;d[o+1]=on?g:0;d[o+2]=on?b:0;d[o+3]=255;}ictx.putImageData(img,0,0);return img;}
+function showStats(lines){stats.replaceChildren(...lines.map(t=>{const d=document.createElement('div');d.textContent=t;return d;}));}
+function centerLines(v,greenCount,flags){const lines=['\u00a0'];if(!greenCount)lines.push('Green: (—, —)');else{for(let i=0;i<greenCount;i++){const o=38+i*8,bw=u16(v,o+4),bh=u16(v,o+6);if(!(bw&&bh))continue;const name=greenCount>1?'Green '+(i+1):'Green';lines.push(name+': ('+(u16(v,o)+((bw-1)>>1))+', '+(u16(v,o+2)+((bh-1)>>1))+')');}}lines.push((flags&2)?'Laser: ('+u16(v,22)+', '+u16(v,24)+')':'Laser: (—, —)');return lines;}
 ctx.imageSmoothingEnabled=true;
-async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff');shown++;const now=performance.now(),fps=1000*shown/(now-last);if(now-last>1000){status.textContent=fps.toFixed(1)+' display FPS · '+(greenCount?greenCount+' green detected':'green not found')+' · '+((flags&2)?'laser detected':'laser not found');last=now;shown=0;}}catch(e){status.textContent=e.message;await new Promise(r=>setTimeout(r,400));}}}
+showStats(['Connecting to ESP32…']);
+async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff');const maskBytes=(w*h+7)>>3,maskAt=102+jpegLen;if(a.byteLength>=maskAt+maskBytes*2){const bytes=new Uint8Array(a);greenImg=drawMask(greenCanvas,greenCtx,greenImg,bytes.subarray(maskAt,maskAt+maskBytes),w,h,0,255,85);laserImg=drawMask(laserCanvas,laserCtx,laserImg,bytes.subarray(maskAt+maskBytes,maskAt+maskBytes*2),w,h,255,49,85);}shown++;const now=performance.now();if(now-last>1000){fpsText=(1000*shown/(now-last)).toFixed(1)+' display FPS';last=now;shown=0;}showStats([fpsText,greenCount+' green detected',(flags&2)?'laser found':'laser not found',...centerLines(v,greenCount,flags)]);}catch(e){showStats([e.message]);await new Promise(r=>setTimeout(r,400));}}}
 setTimeout(loop,400);
 </script></body></html>)HTML";
 
@@ -165,6 +173,10 @@ size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
         put_u16(dst, offset + 4, (uint16_t)summary->green_boxes[i].width);
         put_u16(dst, offset + 6, (uint16_t)summary->green_boxes[i].height);
     }
+    // Masks are taken from the camera pixels, before the center dots are painted.
+    uint8_t *mask_tmp = dst + HEADER_BYTES + MAX_JPEG_BYTES;
+    custom_detection_write_masks(rgb565, (int)(STREAM_WIDTH * STREAM_HEIGHT),
+                                 mask_tmp, mask_tmp + MASK_BYTES);
     // Magenta on the green box, cyan on the laser box. RGB565 little-endian,
     // same layout the JPEG encoder reads.
     if (summary->green_found) {
@@ -192,7 +204,8 @@ size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
                                jpg_dest_write, &jpg);
     if (!ok || jpg.overflow || jpg.len < 2 || jpg.len > 0xffffu) return 0;
     put_u16(dst, 34, (uint16_t)jpg.len);
-    return HEADER_BYTES + jpg.len;
+    memmove(dst + HEADER_BYTES + jpg.len, mask_tmp, MASK_BYTES * 2);
+    return HEADER_BYTES + jpg.len + MASK_BYTES * 2;
 }
 
 esp_err_t send_text(httpd_req_t *req, const char *type, const char *body)
@@ -421,7 +434,7 @@ void jpeg_preview_task(void *)
             memcpy(published_packet, staging_packet, packet_bytes);
             published_bytes = packet_bytes;
             frame_available = true;
-            last_jpeg_bytes = packet_bytes - HEADER_BYTES;
+            last_jpeg_bytes = packet_bytes - HEADER_BYTES - MASK_BYTES * 2;
             xSemaphoreGive(frame_mutex);
             if (frame_ready) xSemaphoreGive(frame_ready);
         }
