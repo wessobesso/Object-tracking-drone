@@ -40,7 +40,17 @@ typedef struct {
     float laser_height_cm;
 } camera_detection_summary_t;
 
+// Center of the tracked box, in the same 200x148 sample coordinates as the
+// live-view boxes. found is false and x/y are 0 when that target is absent.
+typedef struct {
+    int16_t x;
+    int16_t y;
+    bool found;
+} camera_center_point_t;
+
 bool custom_detection_init(int width, int height);
+void custom_detection_get_centers(camera_center_point_t *green,
+                                  camera_center_point_t *laser);
 void custom_detection_process(const uint16_t *pixels, int width, int height,
                               camera_detection_summary_t *summary);
 const uint16_t *custom_detection_get_sampled_frame(int *width, int *height);

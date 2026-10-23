@@ -23,6 +23,8 @@ size_t visited_bytes = 0;
 custom_cv::Workspace workspace = {};
 custom_cv::Config config = custom_cv::defaultConfig();
 uint32_t frame_number = 0;
+camera_center_point_t green_center = {};
+camera_center_point_t laser_center = {};
 }
 
 extern "C" bool custom_detection_init(int width, int height)
@@ -132,6 +134,12 @@ extern "C" void custom_detection_process(const uint16_t *pixels, int width, int 
             summary->laser_height_cm = result.height_cm;
         }
     }
+    green_center.x = result.green.found ? result.green.center.x : 0;
+    green_center.y = result.green.found ? result.green.center.y : 0;
+    green_center.found = result.green.found;
+    laser_center.x = result.laser.found ? result.laser.center.x : 0;
+    laser_center.y = result.laser.found ? result.laser.center.y : 0;
+    laser_center.found = result.laser.found;
     if ((++frame_number % 30u) != 0u) return;
 
     if (result.green.found) {
@@ -157,6 +165,13 @@ extern "C" void custom_detection_process(const uint16_t *pixels, int width, int 
     } else {
         ESP_LOGI(TAG, "Laser spot: not found");
     }
+}
+
+extern "C" void custom_detection_get_centers(camera_center_point_t *green,
+                                             camera_center_point_t *laser)
+{
+    if (green) *green = green_center;
+    if (laser) *laser = laser_center;
 }
 
 extern "C" const uint16_t *custom_detection_get_sampled_frame(int *width, int *height)

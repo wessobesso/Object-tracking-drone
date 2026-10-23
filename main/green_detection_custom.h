@@ -221,6 +221,68 @@ static inline Detection bestComponent(const uint16_t *pixels, int width, int hei
     return best;
 }
 
+// A highlight or a shadow can split one green object into two or three
+// components for a frame. Pieces that sit close together are one object.
+static inline bool greenFragmentsTouch(const Detection &a, const Detection &b) {
+    const int ax2 = a.box.x + a.box.width;
+    const int ay2 = a.box.y + a.box.height;
+    const int bx2 = b.box.x + b.box.width;
+    const int by2 = b.box.y + b.box.height;
+    const int gap_x = ax2 <= b.box.x ? b.box.x - ax2 : (bx2 <= a.box.x ? a.box.x - bx2 : 0);
+    const int gap_y = ay2 <= b.box.y ? b.box.y - ay2 : (by2 <= a.box.y ? a.box.y - by2 : 0);
+    const int aw = a.box.width > a.box.height ? a.box.width : a.box.height;
+    const int bw = b.box.width > b.box.height ? b.box.width : b.box.height;
+    int link = (aw > bw ? aw : bw) / 3;
+    if (link < 8) link = 8;
+    return gap_x <= link && gap_y <= link;
+}
+
+static inline Detection uniteGreen(const Detection &a, const Detection &b) {
+    const int x1 = a.box.x < b.box.x ? a.box.x : b.box.x;
+    const int y1 = a.box.y < b.box.y ? a.box.y : b.box.y;
+    const int x2 = (a.box.x + a.box.width) > (b.box.x + b.box.width)
+                       ? a.box.x + a.box.width : b.box.x + b.box.width;
+    const int y2 = (a.box.y + a.box.height) > (b.box.y + b.box.height)
+                       ? a.box.y + a.box.height : b.box.y + b.box.height;
+    const int bw = x2 - x1;
+    const int bh = y2 - y1;
+    const uint32_t area = a.area + b.area;
+    const float mean = area ? ((float)a.mean_value * (float)a.area +
+                               (float)b.mean_value * (float)b.area) / (float)area
+                            : 0.0f;
+    Detection u = {true,
+        {(int16_t)x1, (int16_t)y1, (int16_t)bw, (int16_t)bh},
+        {(int16_t)(x1 + (bw - 1) / 2), (int16_t)(y1 + (bh - 1) / 2)},
+        area, (uint8_t)(mean + 0.5f)};
+    return u;
+}
+
+static inline void mergeGreenFragments(Result &r) {
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        for (uint8_t i = 0; i < r.green_count && !merged; ++i) {
+            for (uint8_t j = i + 1; j < r.green_count; ++j) {
+                if (!greenFragmentsTouch(r.greens[i], r.greens[j])) continue;
+                r.greens[i] = uniteGreen(r.greens[i], r.greens[j]);
+                for (uint8_t k = j + 1; k < r.green_count; ++k) r.greens[k - 1] = r.greens[k];
+                --r.green_count;
+                merged = true;
+                break;
+            }
+        }
+    }
+    if (!r.green_count) {
+        r.green = {};
+        return;
+    }
+    uint8_t best = 0;
+    for (uint8_t i = 1; i < r.green_count; ++i) {
+        if (r.greens[i].area > r.greens[best].area) best = i;
+    }
+    r.green = r.greens[best];
+}
+
 // Input must be a packed RGB565 framebuffer. Call once per frame.
 static inline Result detect(const uint16_t *rgb565, int width, int height,
                             Workspace &workspace, const Config &cfg = defaultConfig()) {
@@ -228,6 +290,7 @@ static inline Result detect(const uint16_t *rgb565, int width, int height,
     r.green = bestComponent(rgb565, width, height, cfg, workspace,
                             [](uint16_t p, const Config &c){ return greenPixel(p, c); }, false,
                             nullptr, r.greens, &r.green_count, CUSTOM_MAX_GREEN_COMPONENTS);
+    mergeGreenFragments(r);
     r.laser = bestComponent(rgb565, width, height, cfg, workspace,
                             [](uint16_t p, const Config &c){ return laserPixel(p, c); }, true);
     r.error_x = r.green.found ? (int16_t)(r.green.center.x - width / 2) : 0;
@@ -255,6 +318,7 @@ static inline Result detectFast(const uint16_t *rgb565, int width, int height,
         [color_lut](uint16_t p, const Config &) {
             return color_lut && (color_lut[p] & COLOR_GREEN);
         }, false, nullptr, r.greens, &r.green_count, CUSTOM_MAX_GREEN_COMPONENTS);
+    mergeGreenFragments(r);
     r.laser = bestComponent(rgb565, width, height, cfg, workspace,
         [color_lut](uint16_t p, const Config &) {
             return color_lut && (color_lut[p] & COLOR_LASER);

@@ -80,9 +80,10 @@ body{margin:0;background:#111;color:#eee;font:16px system-ui;text-align:center}h
 const canvas=document.getElementById('view'),ctx=canvas.getContext('2d',{alpha:false}),status=document.getElementById('status');
 let last=performance.now(),shown=0;
 function u16(v,o){return v.getUint16(o,true)}
-function rect(v,o,color,label){const x=u16(v,o),y=u16(v,o+2),w=u16(v,o+4),h=u16(v,o+6);if(w&&h){ctx.strokeStyle=color;ctx.lineWidth=1.5;ctx.strokeRect(x+.5,y+.5,w,h);ctx.fillStyle=color;ctx.font='9px monospace';ctx.fillText(label,x+2,Math.max(9,y-2));}}
+function dot(x,y,color){ctx.fillStyle=color;ctx.fillRect(x,y,2,2);}
+function rect(v,o,color,label,dotColor){const x=u16(v,o),y=u16(v,o+2),w=u16(v,o+4),h=u16(v,o+6);if(!(w&&h))return;ctx.strokeStyle=color;ctx.lineWidth=2;ctx.strokeRect(x+.5,y+.5,w,h);ctx.fillStyle=color;ctx.font='9px monospace';ctx.fillText(label,x+2,Math.max(9,y-2));dot(x+((w-1)>>1),y+((h-1)>>1),dotColor);}
 ctx.imageSmoothingEnabled=true;
-async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN');if(flags&2)rect(v,26,'#ff3155','LASER');shown++;const now=performance.now(),fps=1000*shown/(now-last);if(now-last>1000){status.textContent=fps.toFixed(1)+' display FPS · '+(greenCount?greenCount+' green detected':'green not found')+' · '+((flags&2)?'laser detected':'laser not found');last=now;shown=0;}}catch(e){status.textContent=e.message;await new Promise(r=>setTimeout(r,400));}}}
+async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff');shown++;const now=performance.now(),fps=1000*shown/(now-last);if(now-last>1000){status.textContent=fps.toFixed(1)+' display FPS · '+(greenCount?greenCount+' green detected':'green not found')+' · '+((flags&2)?'laser detected':'laser not found');last=now;shown=0;}}catch(e){status.textContent=e.message;await new Promise(r=>setTimeout(r,400));}}}
 setTimeout(loop,400);
 </script></body></html>)HTML";
 
@@ -115,7 +116,22 @@ size_t jpg_dest_write(void *arg, size_t index, const void *data, size_t len)
     return len;
 }
 
-size_t build_packet(uint8_t *dst, const uint16_t *rgb565, int width,
+// 2x2 pixels at the stored box center. No outline. cx,cy is the same point
+// kept in green_center / laser_center: origin + (size - 1) / 2.
+void paint_center_dot(uint16_t *img, int cx, int cy, uint16_t color)
+{
+    for (int dy = 0; dy < 2; ++dy) {
+        const int y = cy + dy;
+        if (y < 0 || y >= (int)STREAM_HEIGHT) continue;
+        for (int dx = 0; dx < 2; ++dx) {
+            const int x = cx + dx;
+            if (x < 0 || x >= (int)STREAM_WIDTH) continue;
+            img[(size_t)y * STREAM_WIDTH + (size_t)x] = color;
+        }
+    }
+}
+
+size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
                     const camera_detection_summary_t *summary)
 {
     memcpy(dst, "GLD1", 4);
@@ -148,6 +164,23 @@ size_t build_packet(uint8_t *dst, const uint16_t *rgb565, int width,
         put_u16(dst, offset + 2, (uint16_t)summary->green_boxes[i].top);
         put_u16(dst, offset + 4, (uint16_t)summary->green_boxes[i].width);
         put_u16(dst, offset + 6, (uint16_t)summary->green_boxes[i].height);
+    }
+    // Magenta on the green box, cyan on the laser box. RGB565 little-endian,
+    // same layout the JPEG encoder reads.
+    if (summary->green_found) {
+        const uint8_t n = summary->green_count < CAMERA_MAX_GREEN_BOXES
+                              ? summary->green_count : CAMERA_MAX_GREEN_BOXES;
+        for (uint8_t i = 0; i < n; ++i) {
+            const camera_detection_box_t &box = summary->green_boxes[i];
+            if (box.width <= 0 || box.height <= 0) continue;
+            paint_center_dot(rgb565, box.left + (box.width - 1) / 2,
+                             box.top + (box.height - 1) / 2, 0xF81F);
+        }
+    }
+    if (summary->laser_found && summary->laser_width > 0 && summary->laser_height > 0) {
+        paint_center_dot(rgb565,
+                         summary->laser_left + (summary->laser_width - 1) / 2,
+                         summary->laser_top + (summary->laser_height - 1) / 2, 0x07FF);
     }
     // The sample is native little-endian RGB565 after the detector's byte swap.
     // 4:2:0 keeps full luma detail and drops enough chroma for the radio.
