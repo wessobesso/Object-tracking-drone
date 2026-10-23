@@ -40,6 +40,7 @@ typedef struct {
     float laser_height_cm;
 } camera_detection_summary_t;
 
+bool custom_detection_init(int width, int height);
 void custom_detection_process(const uint16_t *pixels, int width, int height,
                               camera_detection_summary_t *summary);
 const uint16_t *custom_detection_get_sampled_frame(int *width, int *height);

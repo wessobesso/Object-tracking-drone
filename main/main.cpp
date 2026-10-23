@@ -123,8 +123,6 @@ static camera_config_t camera_config = {
 };
 #endif // CONFIG_IDF_TARGET_ARCH_XTENSA
 
-bool custom_detection_init(int width, int height);
-
 #ifdef CONFIG_IDF_TARGET_ARCH_XTENSA
 typedef struct {
     camera_fb_t *fb;
@@ -214,7 +212,7 @@ static void detection_task(void *arg)
 }
 #endif
 
-void app_main(void)
+extern "C" void app_main(void)
 {
     printf("Starting RGB565 green and laser detector\n");
 #ifdef CONFIG_IDF_TARGET_ARCH_XTENSA

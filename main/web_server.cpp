@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_cache.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
@@ -354,6 +355,18 @@ void dns_server_task(void *)
 // Compresses the latest 200x148 sample on core 0. Doing it here keeps the
 // detector from stalling the camera; a synchronous encode was ~70 ms and
 // pulled the whole pipeline down to about 10 FPS.
+uint32_t preview_nonzero(int y0, int y1)
+{
+    uint32_t count = 0;
+    for (int y = y0; y < y1; y += 2) {
+        const uint16_t *row = preview_pixels + (size_t)y * STREAM_WIDTH;
+        for (int x = 0; x < (int)STREAM_WIDTH; x += 4) {
+            if (row[x] != 0) ++count;
+        }
+    }
+    return count;
+}
+
 void jpeg_preview_task(void *)
 {
     uint32_t encoded = 0;
@@ -361,6 +374,10 @@ void jpeg_preview_task(void *)
     size_t last_jpeg_bytes = 0;
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // Drop any stale copy of the preview this core cached, then read the
+        // lines the detector just wrote back to PSRAM.
+        esp_cache_msync(preview_pixels, PREVIEW_BYTES,
+                        ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
         const int64_t start_us = esp_timer_get_time();
         const size_t packet_bytes = build_packet(staging_packet, preview_pixels,
                                                   (int)STREAM_WIDTH, &preview_summary);
@@ -377,10 +394,13 @@ void jpeg_preview_task(void *)
         }
         __atomic_store_n(&encode_busy, 0, __ATOMIC_RELEASE);
         if (packet_bytes && (++encoded <= 2 || encoded % 30 == 0)) {
-            ESP_LOGI(TAG, "Preview JPEG %u bytes, encode %.1f ms",
+            ESP_LOGI(TAG, "Preview JPEG %u bytes, encode %.1f ms, pixels top/mid/bot %u/%u/%u",
                      (unsigned)last_jpeg_bytes,
                      encoded < 30 ? (float)elapsed_us / 1000.0f
-                                  : (float)encode_total_us / 30.0f / 1000.0f);
+                                  : (float)encode_total_us / 30.0f / 1000.0f,
+                     (unsigned)preview_nonzero(0, 50),
+                     (unsigned)preview_nonzero(50, 100),
+                     (unsigned)preview_nonzero(100, (int)STREAM_HEIGHT));
             if (encoded % 30 == 0) encode_total_us = 0;
         }
     }
@@ -443,7 +463,7 @@ extern "C" bool web_server_start(void)
     staging_packet = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     published_packet = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     transmit_packet = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    preview_pixels = (uint16_t *)heap_caps_malloc(PREVIEW_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    preview_pixels = (uint16_t *)heap_caps_aligned_alloc(64, PREVIEW_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!frame_mutex || !frame_ready || !staging_packet || !published_packet ||
         !transmit_packet || !preview_pixels) {
         ESP_LOGE(TAG, "Could not allocate live-view buffers");
@@ -520,5 +540,9 @@ extern "C" void web_server_publish_frame(const uint16_t *rgb565, int width, int 
     __atomic_store_n(&encode_busy, 1, __ATOMIC_RELAXED);
     memcpy(preview_pixels, rgb565, PREVIEW_BYTES);
     preview_summary = *summary;
+    // The detector runs on the other core. Write the preview through to PSRAM
+    // before the encoder reads it, or the browser gets the top few rows and black.
+    esp_cache_msync(preview_pixels, PREVIEW_BYTES,
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
     xTaskNotifyGive(jpeg_task_handle);
 }
