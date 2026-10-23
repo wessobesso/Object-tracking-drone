@@ -1,0 +1,51 @@
+#ifndef DETECTION_API_H
+#define DETECTION_API_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CAMERA_MAX_GREEN_BOXES 8
+
+typedef struct {
+    int16_t left;
+    int16_t top;
+    int16_t width;
+    int16_t height;
+} camera_detection_box_t;
+
+typedef struct {
+    uint16_t width;
+    uint16_t height;
+    bool green_found;
+    bool laser_found;
+    uint8_t green_count;
+    camera_detection_box_t green_boxes[CAMERA_MAX_GREEN_BOXES];
+    int16_t green_x;
+    int16_t green_y;
+    int16_t green_left;
+    int16_t green_top;
+    int16_t green_width;
+    int16_t green_height;
+    int16_t laser_x;
+    int16_t laser_y;
+    int16_t laser_left;
+    int16_t laser_top;
+    int16_t laser_width;
+    int16_t laser_height;
+    float laser_height_cm;
+} camera_detection_summary_t;
+
+void custom_detection_process(const uint16_t *pixels, int width, int height,
+                              camera_detection_summary_t *summary);
+const uint16_t *custom_detection_get_sampled_frame(int *width, int *height);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

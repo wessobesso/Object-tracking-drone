@@ -1,0 +1,280 @@
+#ifndef GREEN_DETECTION_CUSTOM_H
+#define GREEN_DETECTION_CUSTOM_H
+
+// Header-only RGB565 detector for ESP32 camera framebuffers.
+// No OpenCV, heap allocation, display, or camera-driver dependency.
+// Compile as C++ (Arduino/ESP-IDF C++ component).
+
+#include <stdint.h>
+#include <stddef.h>
+#include <math.h>
+#include <string.h>
+#include <stdlib.h>
+
+namespace custom_cv {
+
+struct Point { int16_t x, y; };
+struct Rect { int16_t x, y, width, height; };
+struct Detection {
+    bool found;
+    Rect box;
+    Point center;
+    uint32_t area;
+    uint8_t mean_value;
+};
+#define CUSTOM_MAX_GREEN_COMPONENTS 8
+struct Result {
+    Detection green;
+    Detection greens[CUSTOM_MAX_GREEN_COMPONENTS];
+    uint8_t green_count;
+    Detection laser;
+    int16_t error_x; // green center minus image center; zero if not found
+    int16_t error_y;
+    float height_cm; // NAN when laser geometry is invalid/not found
+};
+struct Config {
+    uint32_t min_green_area;
+    uint16_t min_green_side;
+    uint8_t green_h_min, green_h_max; // OpenCV-style hue scale: 0..179
+    uint8_t green_s_min, green_v_min;
+    uint8_t laser_s_max, laser_v_min;
+    uint32_t max_laser_area;
+    float baseline_mm;
+    float laser_angle_deg;
+    float horizontal_fov_deg;
+};
+
+static inline Config defaultConfig() {
+    // Green component limits are scaled for the detector's sampled image size.
+    // Include small yellow-green/olive objects under imperfect white balance.
+    // Keep a modest saturation floor to reject neutral background and noise.
+    Config c = {800, 20, 28, 90, 70, 35, 100, 220, 1500, 22.0f, 10.0f, 66.5f};
+    return c;
+}
+
+// Workspace requirement: visited_bytes >= ceil(width*height/8),
+// queue_entries >= width*height uint32_t entries. Allocate it once and reuse.
+// At 320x240 this is about 9.6 KB + 38.4 KB. Use PSRAM if available.
+struct Workspace {
+    uint8_t *visited;
+    size_t visited_bytes;
+    uint32_t *queue;
+    size_t queue_entries;
+};
+
+struct HSV { uint8_t h, s, v; };
+static inline HSV rgb565ToHSV(uint16_t p) {
+    const float r = ((p >> 11) & 31) * (255.0f / 31.0f);
+    const float g = ((p >> 5) & 63) * (255.0f / 63.0f);
+    const float b = (p & 31) * (255.0f / 31.0f);
+    const float mx = fmaxf(r, fmaxf(g, b));
+    const float mn = fminf(r, fminf(g, b));
+    const float d = mx - mn;
+    float h = 0.0f;
+    if (d > 0.0f) {
+        if (mx == r) h = 60.0f * fmodf((g - b) / d, 6.0f);
+        else if (mx == g) h = 60.0f * (((b - r) / d) + 2.0f);
+        else h = 60.0f * (((r - g) / d) + 4.0f);
+    }
+    if (h < 0.0f) h += 360.0f;
+    HSV out;
+    out.h = (uint8_t)(h * 0.5f + 0.5f);
+    out.s = mx <= 0.0f ? 0 : (uint8_t)(d * 255.0f / mx + 0.5f);
+    out.v = (uint8_t)(mx + 0.5f);
+    return out;
+}
+
+static inline bool greenPixel(uint16_t p, const Config &c) {
+    const HSV x = rgb565ToHSV(p);
+    return x.h >= c.green_h_min && x.h <= c.green_h_max &&
+           x.s >= c.green_s_min && x.v >= c.green_v_min;
+}
+static inline bool laserPixel(uint16_t p, const Config &c) {
+    const HSV x = rgb565ToHSV(p);
+    // Track the laser's compact white hot spot. Low exposure should suppress
+    // the broader table reflections that previously passed this threshold.
+    return x.s <= c.laser_s_max && x.v >= c.laser_v_min;
+}
+
+static inline bool laserChromaticSupport(uint16_t p) {
+    const HSV x = rgb565ToHSV(p);
+    return (x.h <= 10 || x.h >= 150) && x.s >= 45 && x.v >= 170;
+}
+
+enum : uint8_t { COLOR_GREEN = 1u, COLOR_LASER = 2u, COLOR_LASER_CHROMA = 4u };
+
+// Build once at startup so the frame loop classifies each RGB565 value with
+// one byte lookup instead of repeatedly converting it to HSV with floats.
+static inline void buildColorLut(uint8_t *lut, const Config &c) {
+    if (!lut) return;
+    for (uint32_t p = 0; p <= UINT16_MAX; ++p) {
+        const HSV x = rgb565ToHSV((uint16_t)p);
+        uint8_t flags = 0;
+        if (x.h >= c.green_h_min && x.h <= c.green_h_max &&
+            x.s >= c.green_s_min && x.v >= c.green_v_min) flags |= COLOR_GREEN;
+        if (laserPixel((uint16_t)p, c)) flags |= COLOR_LASER;
+        if ((x.h <= 10 || x.h >= 150) && x.s >= 45 && x.v >= 170)
+            flags |= COLOR_LASER_CHROMA;
+        lut[p] = flags;
+    }
+}
+
+static inline uint8_t rgb565Value(uint16_t p) {
+    const uint8_t r = (uint8_t)((((p >> 11) & 31u) * 255u + 15u) / 31u);
+    const uint8_t g = (uint8_t)((((p >> 5) & 63u) * 255u + 31u) / 63u);
+    const uint8_t b = (uint8_t)(((p & 31u) * 255u + 15u) / 31u);
+    const uint8_t rg = r > g ? r : g;
+    return rg > b ? rg : b;
+}
+static inline bool bitGet(const uint8_t *p, uint32_t i) {
+    return (p[i >> 3] & (uint8_t)(1u << (i & 7))) != 0;
+}
+static inline void bitSet(uint8_t *p, uint32_t i) {
+    p[i >> 3] |= (uint8_t)(1u << (i & 7));
+}
+
+// Finds the best connected component for a predicate using 8-neighbour connectivity.
+// Pixels are converted on demand, so no full HSV image or binary mask is stored.
+template <typename Predicate>
+static inline Detection bestComponent(const uint16_t *pixels, int width, int height,
+                                      const Config &cfg, Workspace &ws,
+                                      Predicate predicate, bool laser_mode,
+                                      const uint8_t *support_lut = nullptr,
+                                      Detection *components = nullptr,
+                                      uint8_t *component_count = nullptr,
+                                      uint8_t component_capacity = 0) {
+    Detection best = {false, {0,0,0,0}, {0,0}, 0, 0};
+    const uint32_t n = (uint32_t)width * (uint32_t)height;
+    const size_t needed_bits = ((size_t)n + 7u) / 8u;
+    if (!pixels || width <= 0 || height <= 0 || !ws.visited || !ws.queue ||
+        ws.visited_bytes < needed_bits || ws.queue_entries < n) return best;
+    memset(ws.visited, 0, needed_bits);
+
+    float best_score = -1.0f;
+    for (uint32_t seed = 0; seed < n; ++seed) {
+        if (bitGet(ws.visited, seed) || !predicate(pixels[seed], cfg)) continue;
+        uint32_t head = 0, tail = 0;
+        ws.queue[tail++] = seed; bitSet(ws.visited, seed);
+        int minx = width, miny = height, maxx = -1, maxy = -1;
+        uint64_t sum_v = 0;
+        uint32_t laser_support = 0;
+        while (head < tail) {
+            const uint32_t idx = ws.queue[head++];
+            const int x = (int)(idx % (uint32_t)width);
+            const int y = (int)(idx / (uint32_t)width);
+            sum_v += rgb565Value(pixels[idx]);
+            if (laser_mode && support_lut &&
+                (support_lut[pixels[idx]] & COLOR_LASER_CHROMA) != 0) ++laser_support;
+            if (x < minx) minx = x;
+            if (x > maxx) maxx = x;
+            if (y < miny) miny = y;
+            if (y > maxy) maxy = y;
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int ny = y + dy; if (ny < 0 || ny >= height) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    const int nx = x + dx; if (nx < 0 || nx >= width) continue;
+                    const uint32_t ni = (uint32_t)ny * (uint32_t)width + (uint32_t)nx;
+                    if (!bitGet(ws.visited, ni) && predicate(pixels[ni], cfg)) {
+                        bitSet(ws.visited, ni);
+                        if (tail < ws.queue_entries) ws.queue[tail++] = ni;
+                    }
+                }
+            }
+        }
+        const uint32_t area = tail;
+        const int bw = maxx - minx + 1, bh = maxy - miny + 1;
+        if (!area || bw <= 0 || bh <= 0) continue;
+        if (!laser_mode) {
+            if (area < cfg.min_green_area || bw < cfg.min_green_side || bh < cfg.min_green_side) continue;
+        } else {
+            const float aspect = (float)(bw > bh ? bw : bh) / (float)(bw < bh ? bw : bh);
+            // Per-pixel rules above already gate white and red intensity. A
+            // lower component mean allows a bright red halo around a white core.
+            if (area > cfg.max_laser_area || aspect > 2.5f || (sum_v / area) < 175u ||
+                (support_lut && (laser_support < 2u || laser_support * 100u < area * 2u))) continue;
+        }
+        const float mean_v = (float)sum_v / (float)area;
+        const float score = laser_mode
+            ? mean_v * sqrtf((float)area) / (1.0f + 0.25f * (float)abs(bw - bh))
+            : (float)area;
+        Detection candidate = {true,
+            {(int16_t)minx, (int16_t)miny, (int16_t)bw, (int16_t)bh},
+            {(int16_t)(minx + (bw - 1) / 2), (int16_t)(miny + (bh - 1) / 2)},
+            area, (uint8_t)(mean_v + 0.5f)};
+        if (!laser_mode && components && component_count && component_capacity) {
+            uint8_t pos = 0;
+            while (pos < *component_count && components[pos].area >= area) ++pos;
+            if (pos < component_capacity) {
+                uint8_t end = *component_count < component_capacity ? *component_count :
+                              (uint8_t)(component_capacity - 1);
+                while (end > pos) { components[end] = components[end - 1]; --end; }
+                components[pos] = candidate;
+                if (*component_count < component_capacity) ++*component_count;
+            }
+        }
+        if (score > best_score) {
+            best_score = score;
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+// Input must be a packed RGB565 framebuffer. Call once per frame.
+static inline Result detect(const uint16_t *rgb565, int width, int height,
+                            Workspace &workspace, const Config &cfg = defaultConfig()) {
+    Result r = {};
+    r.green = bestComponent(rgb565, width, height, cfg, workspace,
+                            [](uint16_t p, const Config &c){ return greenPixel(p, c); }, false,
+                            nullptr, r.greens, &r.green_count, CUSTOM_MAX_GREEN_COMPONENTS);
+    r.laser = bestComponent(rgb565, width, height, cfg, workspace,
+                            [](uint16_t p, const Config &c){ return laserPixel(p, c); }, true);
+    r.error_x = r.green.found ? (int16_t)(r.green.center.x - width / 2) : 0;
+    r.error_y = r.green.found ? (int16_t)(r.green.center.y - height / 2) : 0;
+    r.height_cm = NAN;
+    if (r.laser.found && width > 0) {
+        const float pi = 3.14159265358979323846f;
+        const float fx = (float)width / (2.0f * tanf(cfg.horizontal_fov_deg * pi / 360.0f));
+        const float offset = (float)r.laser.center.x - ((float)width - 1.0f) * 0.5f;
+        const float ray_angle = atanf(offset / fx);
+        const float denominator = tanf(ray_angle) + tanf(cfg.laser_angle_deg * pi / 180.0f);
+        if (denominator > 1e-6f) {
+            const float mm = cfg.baseline_mm / denominator;
+            if (isfinite(mm) && mm > 0.0f && mm < 10000.0f) r.height_cm = mm / 10.0f;
+        }
+    }
+    return r;
+}
+
+static inline Result detectFast(const uint16_t *rgb565, int width, int height,
+                                Workspace &workspace, const uint8_t *color_lut,
+                                const Config &cfg = defaultConfig()) {
+    Result r = {};
+    r.green = bestComponent(rgb565, width, height, cfg, workspace,
+        [color_lut](uint16_t p, const Config &) {
+            return color_lut && (color_lut[p] & COLOR_GREEN);
+        }, false, nullptr, r.greens, &r.green_count, CUSTOM_MAX_GREEN_COMPONENTS);
+    r.laser = bestComponent(rgb565, width, height, cfg, workspace,
+        [color_lut](uint16_t p, const Config &) {
+            return color_lut && (color_lut[p] & COLOR_LASER);
+        }, true, nullptr);
+    r.error_x = r.green.found ? (int16_t)(r.green.center.x - width / 2) : 0;
+    r.error_y = r.green.found ? (int16_t)(r.green.center.y - height / 2) : 0;
+    r.height_cm = NAN;
+    if (r.laser.found && width > 0) {
+        const float pi = 3.14159265358979323846f;
+        const float fx = (float)width / (2.0f * tanf(cfg.horizontal_fov_deg * pi / 360.0f));
+        const float offset = (float)r.laser.center.x - ((float)width - 1.0f) * 0.5f;
+        const float ray_angle = atanf(offset / fx);
+        const float denominator = tanf(ray_angle) + tanf(cfg.laser_angle_deg * pi / 180.0f);
+        if (denominator > 1e-6f) {
+            const float mm = cfg.baseline_mm / denominator;
+            if (isfinite(mm) && mm > 0.0f && mm < 10000.0f) r.height_cm = mm / 10.0f;
+        }
+    }
+    return r;
+}
+
+} // namespace custom_cv
+#endif // GREEN_DETECTION_CUSTOM_H

@@ -1,0 +1,29 @@
+# ESP-IDF build output
+build/
+managed_components/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials.json
+
+# IDE and OS files
+.DS_Store
+.vscode/
+.idea/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Compiled files
+*.o
+*.a
+*.so
+*.d
