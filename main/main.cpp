@@ -244,11 +244,10 @@ extern "C" void app_main(void)
     sensor_t *s = esp_camera_sensor_get();
     ESP_LOGI("CAM", "Camera sensor %2.2x %2.2x %4.4x %2.2x", s->id.MIDH, s->id.MIDL, s->id.PID, s->id.VER);
     if (s->id.PID == GC0308_PID) {
-        // Exposure is sensor lines. 480 and 300 both washed a bright green
-        // object out. 200 leaves the color darker and more saturated.
-        // Gain 24 (of 0-30) supplies the rest of the brightness.
-        // AEC and AGC stay off so the sensor does not hunt.
-        const int exposure = 200;
+        // Exposure is sensor lines. 480 and 300 washed a bright green object
+        // out. 240 was the last usable step. 290 is that value plus 50.
+        // Gain stays 24. AEC and AGC stay off so the sensor does not hunt.
+        const int exposure = 290;
         const int gain = 24;
         s->set_exposure_ctrl(s, 0);
         s->set_gain_ctrl(s, 0);

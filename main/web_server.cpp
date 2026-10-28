@@ -36,7 +36,7 @@ constexpr size_t PREVIEW_BYTES = STREAM_WIDTH * STREAM_HEIGHT * sizeof(uint16_t)
 constexpr int JPEG_QUALITY = 85;
 constexpr size_t MAX_JPEG_BYTES = 48 * 1024;
 constexpr size_t MASK_BYTES = (STREAM_WIDTH * STREAM_HEIGHT + 7) / 8;
-constexpr size_t PACKET_BYTES = HEADER_BYTES + MAX_JPEG_BYTES + MASK_BYTES * 2;
+constexpr size_t PACKET_BYTES = HEADER_BYTES + MAX_JPEG_BYTES + MASK_BYTES * 2 + 2;
 
 SemaphoreHandle_t frame_mutex;
 SemaphoreHandle_t frame_ready;
@@ -91,7 +91,7 @@ function showStats(lines){stats.replaceChildren(...lines.map(t=>{const d=documen
 function centerLines(v,greenCount,flags){const lines=['\u00a0'];if(!greenCount)lines.push('Green: (—, —)');else{for(let i=0;i<greenCount;i++){const o=38+i*8,bw=u16(v,o+4),bh=u16(v,o+6);if(!(bw&&bh))continue;const name=greenCount>1?'Green '+(i+1):'Green';lines.push(name+': ('+(u16(v,o)+((bw-1)>>1))+', '+(u16(v,o+2)+((bh-1)>>1))+')');}}lines.push((flags&2)?'Laser: ('+u16(v,22)+', '+u16(v,24)+')':'Laser: (—, —)');return lines;}
 ctx.imageSmoothingEnabled=true;
 showStats(['Connecting to ESP32…']);
-async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff');const maskBytes=(w*h+7)>>3,maskAt=102+jpegLen;if(a.byteLength>=maskAt+maskBytes*2){const bytes=new Uint8Array(a);greenImg=drawMask(greenCanvas,greenCtx,greenImg,bytes.subarray(maskAt,maskAt+maskBytes),w,h,0,255,85);laserImg=drawMask(laserCanvas,laserCtx,laserImg,bytes.subarray(maskAt+maskBytes,maskAt+maskBytes*2),w,h,255,49,85);}shown++;const now=performance.now();if(now-last>1000){fpsText=(1000*shown/(now-last)).toFixed(1)+' display FPS';last=now;shown=0;}showStats([fpsText,greenCount+' green detected',(flags&2)?'laser found':'laser not found',...centerLines(v,greenCount,flags)]);}catch(e){showStats([e.message]);await new Promise(r=>setTimeout(r,400));}}}
+async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff');const maskBytes=(w*h+7)>>3,maskAt=102+jpegLen;if(a.byteLength>=maskAt+maskBytes*2){const bytes=new Uint8Array(a);greenImg=drawMask(greenCanvas,greenCtx,greenImg,bytes.subarray(maskAt,maskAt+maskBytes),w,h,0,255,85);laserImg=drawMask(laserCanvas,laserCtx,laserImg,bytes.subarray(maskAt+maskBytes,maskAt+maskBytes*2),w,h,255,49,85);}shown++;const now=performance.now();if(now-last>1000){fpsText=(1000*shown/(now-last)).toFixed(1)+' display FPS';last=now;shown=0;}const heightAt=maskAt+maskBytes*2;const heightMm=a.byteLength>=heightAt+2?u16(v,heightAt):0;showStats([fpsText,greenCount+' green detected',(flags&2)?'laser found':'laser not found',...centerLines(v,greenCount,flags),heightMm?'Height: '+heightMm+' mm':'Height: —']);}catch(e){showStats([e.message]);await new Promise(r=>setTimeout(r,400));}}}
 setTimeout(loop,400);
 </script></body></html>)HTML";
 
@@ -205,7 +205,13 @@ size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
     if (!ok || jpg.overflow || jpg.len < 2 || jpg.len > 0xffffu) return 0;
     put_u16(dst, 34, (uint16_t)jpg.len);
     memmove(dst + HEADER_BYTES + jpg.len, mask_tmp, MASK_BYTES * 2);
-    return HEADER_BYTES + jpg.len + MASK_BYTES * 2;
+    uint16_t height_mm = 0;
+    if (summary->laser_found && summary->laser_height_cm > 0.0f) {
+        const float mm = summary->laser_height_cm * 10.0f;
+        if (mm < 65535.0f) height_mm = (uint16_t)(mm + 0.5f);
+    }
+    put_u16(dst, HEADER_BYTES + jpg.len + MASK_BYTES * 2, height_mm);
+    return HEADER_BYTES + jpg.len + MASK_BYTES * 2 + 2;
 }
 
 esp_err_t send_text(httpd_req_t *req, const char *type, const char *body)
@@ -434,7 +440,7 @@ void jpeg_preview_task(void *)
             memcpy(published_packet, staging_packet, packet_bytes);
             published_bytes = packet_bytes;
             frame_available = true;
-            last_jpeg_bytes = packet_bytes - HEADER_BYTES - MASK_BYTES * 2;
+            last_jpeg_bytes = packet_bytes - HEADER_BYTES - MASK_BYTES * 2 - 2;
             xSemaphoreGive(frame_mutex);
             if (frame_ready) xSemaphoreGive(frame_ready);
         }

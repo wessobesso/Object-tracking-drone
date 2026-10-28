@@ -41,14 +41,27 @@ struct Config {
     uint32_t max_laser_area;
     float baseline_mm;
     float laser_angle_deg;
-    float horizontal_fov_deg;
+    float focal_length_mm;
+    float pixel_size_mm;
 };
 
 static inline Config defaultConfig() {
     // Green component limits are scaled for the detector's sampled image size.
     // Include small yellow-green/olive objects under imperfect white balance.
     // Keep a modest saturation floor to reject neutral background and noise.
-    Config c = {800, 20, 28, 90, 70, 35, 100, 220, 1500, 22.0f, 10.0f, 66.5f};
+    // baseline_mm: laser is 90 mm from the lens.
+    // laser_angle_deg: 5.14 degrees from straight down, tilted inward.
+    // A centered dot is B / tan(5.14 deg) = 1000.5 mm.
+    // In the live image that inward axis runs vertically: closer moves the
+    // dot down. The horizontal coordinate barely moves.
+    // focal_length_mm: 1.40 mm. The KLT-VM01-GC0308 V1.2 sheet prints both
+    // EFL 1.75 mm and HFOV 75.6 deg on a 640x480 sensor. Those two do not
+    // agree: 1.75 mm on 3.4 um pixels is a 63.7 deg horizontal field, and
+    // that field sweeps the dot most of the way across this frame between
+    // 1 m and close to the ground. The printed field angle is the image
+    // scale, so f = (320 * 0.0034) / tan(75.6/2) = 1.40 mm.
+    // pixel_size_mm: 0.0034 mm, from the GalaxyCore GC0308 datasheet.
+    Config c = {800, 20, 28, 90, 70, 35, 100, 220, 1500, 90.0f, 5.14f, 1.40f, 0.0034f};
     return c;
 }
 
@@ -283,6 +296,29 @@ static inline void mergeGreenFragments(Result &r) {
     r.green = r.greens[best];
 }
 
+// Camera looks straight down. The laser is 90 mm from the lens and tilted
+// 5.14 degrees inward. On this image the beam is along the vertical axis:
+// a measured 220 mm put the spot at (111, 113) on the 200x148 sample, which
+// is 12 px right of center and 40 px below it. The 12 px horizontal term
+// solves to about 520 mm. The downward term is the baseline shift.
+// Closer to the ground moves the dot down; farther moves it up.
+//   Z = B / (tan(5.14 deg) + y_down * k * p / f)
+// One sample pixel is 3 GC0308 pixels: the Espressif driver CIF path keeps
+// a 600x444 window (2/3 subsample, register 0x54 = 0x33), then detection
+// keeps every second pixel. f is 1.40 mm from the module's 75.6 deg field.
+static inline float laserDistanceMm(float spot_y, int height, const Config &cfg) {
+    if (height <= 0 || cfg.focal_length_mm <= 0.0f) return NAN;
+    constexpr float kSensorPixelsPerSample = 3.0f;
+    const float pi = 3.14159265358979323846f;
+    const float y_down = spot_y - ((float)height - 1.0f) * 0.5f;
+    const float tan_phi = y_down * kSensorPixelsPerSample * cfg.pixel_size_mm / cfg.focal_length_mm;
+    const float denominator = tanf(cfg.laser_angle_deg * pi / 180.0f) + tan_phi;
+    if (denominator <= 1e-6f) return NAN;
+    const float mm = cfg.baseline_mm / denominator;
+    if (!isfinite(mm) || mm <= 0.0f || mm >= 10000.0f) return NAN;
+    return mm;
+}
+
 // Input must be a packed RGB565 framebuffer. Call once per frame.
 static inline Result detect(const uint16_t *rgb565, int width, int height,
                             Workspace &workspace, const Config &cfg = defaultConfig()) {
@@ -296,16 +332,9 @@ static inline Result detect(const uint16_t *rgb565, int width, int height,
     r.error_x = r.green.found ? (int16_t)(r.green.center.x - width / 2) : 0;
     r.error_y = r.green.found ? (int16_t)(r.green.center.y - height / 2) : 0;
     r.height_cm = NAN;
-    if (r.laser.found && width > 0) {
-        const float pi = 3.14159265358979323846f;
-        const float fx = (float)width / (2.0f * tanf(cfg.horizontal_fov_deg * pi / 360.0f));
-        const float offset = (float)r.laser.center.x - ((float)width - 1.0f) * 0.5f;
-        const float ray_angle = atanf(offset / fx);
-        const float denominator = tanf(ray_angle) + tanf(cfg.laser_angle_deg * pi / 180.0f);
-        if (denominator > 1e-6f) {
-            const float mm = cfg.baseline_mm / denominator;
-            if (isfinite(mm) && mm > 0.0f && mm < 10000.0f) r.height_cm = mm / 10.0f;
-        }
+    if (r.laser.found) {
+        const float mm = laserDistanceMm((float)r.laser.center.y, height, cfg);
+        if (isfinite(mm)) r.height_cm = mm / 10.0f;
     }
     return r;
 }
@@ -326,16 +355,9 @@ static inline Result detectFast(const uint16_t *rgb565, int width, int height,
     r.error_x = r.green.found ? (int16_t)(r.green.center.x - width / 2) : 0;
     r.error_y = r.green.found ? (int16_t)(r.green.center.y - height / 2) : 0;
     r.height_cm = NAN;
-    if (r.laser.found && width > 0) {
-        const float pi = 3.14159265358979323846f;
-        const float fx = (float)width / (2.0f * tanf(cfg.horizontal_fov_deg * pi / 360.0f));
-        const float offset = (float)r.laser.center.x - ((float)width - 1.0f) * 0.5f;
-        const float ray_angle = atanf(offset / fx);
-        const float denominator = tanf(ray_angle) + tanf(cfg.laser_angle_deg * pi / 180.0f);
-        if (denominator > 1e-6f) {
-            const float mm = cfg.baseline_mm / denominator;
-            if (isfinite(mm) && mm > 0.0f && mm < 10000.0f) r.height_cm = mm / 10.0f;
-        }
+    if (r.laser.found) {
+        const float mm = laserDistanceMm((float)r.laser.center.y, height, cfg);
+        if (isfinite(mm)) r.height_cm = mm / 10.0f;
     }
     return r;
 }
