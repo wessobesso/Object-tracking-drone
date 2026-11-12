@@ -1,10 +1,12 @@
     menu "Camera Pinout Configuration"
         choice CAMERA_MODULE
             bool "Select Camera Pinout"
-            default CAMERA_MODULE_ESP_EYE
+            default CAMERA_MODULE_FREENOVE_S3_WROOM
             help
                 Select Camera Pinout.
 
+            config CAMERA_MODULE_FREENOVE_S3_WROOM
+                bool "Freenove ESP32-S3-WROOM"
             config CAMERA_MODULE_ESP_EYE
                 bool "ESP-EYE DevKit"
             config CAMERA_MODULE_ESP_S3_EYE

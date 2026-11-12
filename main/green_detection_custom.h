@@ -48,7 +48,9 @@ struct Config {
 static inline Config defaultConfig() {
     // Green component limits are scaled for the detector's sampled image size.
     // Include small yellow-green/olive objects under imperfect white balance.
-    // Keep a modest saturation floor to reject neutral background and noise.
+    // Dim green keeps a saturation floor of 70 so gray background stays out.
+    // Bright green may be paler: a laser highlight on the object drops
+    // saturation without leaving the green hue. That case is handled below.
     // baseline_mm: laser is 90 mm from the lens.
     // laser_angle_deg: 5.14 degrees from straight down, tilted inward.
     // A centered dot is B / tan(5.14 deg) = 1000.5 mm.
@@ -97,10 +99,23 @@ static inline HSV rgb565ToHSV(uint16_t p) {
     return out;
 }
 
+// A green laser on the green object drives the lit pixels toward white.
+// Hue stays green while saturation falls. 30/255 is still a visible tint
+// (at full scale the channels differ by 30 counts). Dim pixels keep the
+// normal floor of 70. A fully clipped core has saturation 0 and hue 0, so
+// no saturation change can classify it; that core is filled only when the
+// green object surrounds it.
+static constexpr uint8_t kLitGreenSMin = 30;
+static constexpr uint8_t kLitGreenVMin = 170;
+static constexpr uint8_t kEnclosedHighlightV = 150;
+
+static inline bool greenFromHSV(const HSV &x, const Config &c) {
+    if (x.h < c.green_h_min || x.h > c.green_h_max || x.v < c.green_v_min) return false;
+    if (x.s >= c.green_s_min) return true;
+    return x.s >= kLitGreenSMin && x.v >= kLitGreenVMin;
+}
 static inline bool greenPixel(uint16_t p, const Config &c) {
-    const HSV x = rgb565ToHSV(p);
-    return x.h >= c.green_h_min && x.h <= c.green_h_max &&
-           x.s >= c.green_s_min && x.v >= c.green_v_min;
+    return greenFromHSV(rgb565ToHSV(p), c);
 }
 static inline bool laserPixel(uint16_t p, const Config &c) {
     const HSV x = rgb565ToHSV(p);
@@ -123,8 +138,7 @@ static inline void buildColorLut(uint8_t *lut, const Config &c) {
     for (uint32_t p = 0; p <= UINT16_MAX; ++p) {
         const HSV x = rgb565ToHSV((uint16_t)p);
         uint8_t flags = 0;
-        if (x.h >= c.green_h_min && x.h <= c.green_h_max &&
-            x.s >= c.green_s_min && x.v >= c.green_v_min) flags |= COLOR_GREEN;
+        if (greenFromHSV(x, c)) flags |= COLOR_GREEN;
         if (laserPixel((uint16_t)p, c)) flags |= COLOR_LASER;
         if ((x.h <= 10 || x.h >= 150) && x.s >= 45 && x.v >= 170)
             flags |= COLOR_LASER_CHROMA;
@@ -146,6 +160,50 @@ static inline void bitSet(uint8_t *p, uint32_t i) {
     p[i >> 3] |= (uint8_t)(1u << (i & 7));
 }
 
+// Same enclosed-highlight rule as the green component flood, applied to the
+// mask the browser draws. Bright pixels the color test cannot call green
+// (white core, magenta clip) are painted back only when green surrounds them.
+static inline void fillEnclosedHighlights(uint8_t *green_bits, const uint16_t *pixels,
+                                          int width, int height, Workspace &ws) {
+    const uint32_t n = (uint32_t)width * (uint32_t)height;
+    const size_t needed = ((size_t)n + 7u) / 8u;
+    if (!green_bits || !pixels || width <= 0 || height <= 0 || !ws.visited || !ws.queue ||
+        ws.visited_bytes < needed || ws.queue_entries < n) return;
+    memset(ws.visited, 0, needed);
+    uint32_t head = 0, tail = 0;
+    auto mark_outside = [&](int x, int y) {
+        const uint32_t i = (uint32_t)y * (uint32_t)width + (uint32_t)x;
+        if (bitGet(ws.visited, i) || bitGet(green_bits, i)) return;
+        bitSet(ws.visited, i);
+        if (tail < ws.queue_entries) ws.queue[tail++] = i;
+    };
+    for (int x = 0; x < width; ++x) {
+        mark_outside(x, 0);
+        if (height > 1) mark_outside(x, height - 1);
+    }
+    for (int y = 1; y < height - 1; ++y) {
+        mark_outside(0, y);
+        if (width > 1) mark_outside(width - 1, y);
+    }
+    while (head < tail) {
+        const uint32_t idx = ws.queue[head++];
+        const int x = (int)(idx % (uint32_t)width);
+        const int y = (int)(idx / (uint32_t)width);
+        for (int dy = -1; dy <= 1; ++dy) {
+            const int ny = y + dy; if (ny < 0 || ny >= height) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                const int nx = x + dx; if (nx < 0 || nx >= width) continue;
+                mark_outside(nx, ny);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (bitGet(green_bits, i) || bitGet(ws.visited, i)) continue;
+        if (rgb565Value(pixels[i]) >= kEnclosedHighlightV) bitSet(green_bits, i);
+    }
+}
+
 // Finds the best connected component for a predicate using 8-neighbour connectivity.
 // Pixels are converted on demand, so no full HSV image or binary mask is stored.
 template <typename Predicate>
@@ -162,6 +220,40 @@ static inline Detection bestComponent(const uint16_t *pixels, int width, int hei
     if (!pixels || width <= 0 || height <= 0 || !ws.visited || !ws.queue ||
         ws.visited_bytes < needed_bits || ws.queue_entries < n) return best;
     memset(ws.visited, 0, needed_bits);
+
+    // Background is everything non-green that touches the image border.
+    // A clipped laser core inside the object does not, so the flood below
+    // can take it back without also taking the laser spot on the floor.
+    if (!laser_mode) {
+        uint32_t head = 0, tail = 0;
+        auto mark_outside = [&](int x, int y) {
+            const uint32_t i = (uint32_t)y * (uint32_t)width + (uint32_t)x;
+            if (bitGet(ws.visited, i) || predicate(pixels[i], cfg)) return;
+            bitSet(ws.visited, i);
+            if (tail < ws.queue_entries) ws.queue[tail++] = i;
+        };
+        for (int x = 0; x < width; ++x) {
+            mark_outside(x, 0);
+            if (height > 1) mark_outside(x, height - 1);
+        }
+        for (int y = 1; y < height - 1; ++y) {
+            mark_outside(0, y);
+            if (width > 1) mark_outside(width - 1, y);
+        }
+        while (head < tail) {
+            const uint32_t idx = ws.queue[head++];
+            const int x = (int)(idx % (uint32_t)width);
+            const int y = (int)(idx / (uint32_t)width);
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int ny = y + dy; if (ny < 0 || ny >= height) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    const int nx = x + dx; if (nx < 0 || nx >= width) continue;
+                    mark_outside(nx, ny);
+                }
+            }
+        }
+    }
 
     float best_score = -1.0f;
     for (uint32_t seed = 0; seed < n; ++seed) {
@@ -188,7 +280,10 @@ static inline Detection bestComponent(const uint16_t *pixels, int width, int hei
                     if (dx == 0 && dy == 0) continue;
                     const int nx = x + dx; if (nx < 0 || nx >= width) continue;
                     const uint32_t ni = (uint32_t)ny * (uint32_t)width + (uint32_t)nx;
-                    if (!bitGet(ws.visited, ni) && predicate(pixels[ni], cfg)) {
+                    const bool enclosed_highlight =
+                        !laser_mode && rgb565Value(pixels[ni]) >= kEnclosedHighlightV;
+                    if (!bitGet(ws.visited, ni) &&
+                        (predicate(pixels[ni], cfg) || enclosed_highlight)) {
                         bitSet(ws.visited, ni);
                         if (tail < ws.queue_entries) ws.queue[tail++] = ni;
                     }

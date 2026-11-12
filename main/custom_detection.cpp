@@ -190,6 +190,10 @@ extern "C" void custom_detection_write_masks(const uint16_t *pixels, int pixel_c
         if (flags & custom_cv::COLOR_GREEN) green_bits[byte] |= bit;
         if (flags & custom_cv::COLOR_LASER) laser_bits[byte] |= bit;
     }
+    if (sample_width > 0 && sample_height > 0 &&
+        pixel_count == sample_width * sample_height) {
+        custom_cv::fillEnclosedHighlights(green_bits, pixels, sample_width, sample_height, workspace);
+    }
 }
 
 extern "C" const uint16_t *custom_detection_get_sampled_frame(int *width, int *height)

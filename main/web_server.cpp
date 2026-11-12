@@ -1,6 +1,7 @@
 #include "web_server.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_cache.h"
@@ -12,6 +13,8 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "fc_command_centre.h"
+#include "fc_mavlink.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -74,10 +77,64 @@ void wifi_event_log(void *, esp_event_base_t base, int32_t id, void *data)
 const char INDEX_HTML[] = R"HTML(<!doctype html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ESP32 Camera Feed</title><style>
-body{margin:0;background:#111;color:#eee;font:16px system-ui}header{padding:16px 12px 10px;text-align:center}h1{font-size:1.35rem;font-weight:600;margin:0}#stage{display:flex;justify-content:center;align-items:flex-start;gap:14px;padding:4px 16px 0}#view{width:min(760px,calc(100vw - 300px));height:auto;border:1px solid #3c3c3c;background:#000;display:block}#stats{width:240px;flex:0 0 240px;border:1px solid #3c3c3c;background:#1a1a1a;color:#9fd39f;border-radius:6px;padding:10px 12px;font:14px ui-monospace,SFMono-Regular,monospace;text-align:left;line-height:1.6}#masks{display:flex;justify-content:center;align-items:flex-start;gap:28px;padding:18px 16px 28px;flex-wrap:wrap}.mask{display:flex;flex-direction:column;align-items:center;gap:6px}.mask canvas{width:min(36vw,280px);height:auto;border:1px solid #3c3c3c;background:#000;image-rendering:pixelated}.mask div{color:#aaa;font-size:.85rem}
+body{margin:0;background:#111;color:#eee;font:16px system-ui}header{padding:16px 12px 10px;text-align:center}h1{font-size:1.35rem;font-weight:600;margin:0}#stage{display:flex;justify-content:center;align-items:flex-start;gap:14px;padding:4px 16px 0;flex-wrap:wrap}#view{width:min(760px,calc(100vw - 300px));max-width:100%;height:auto;border:1px solid #3c3c3c;background:#000;display:block}#stats{width:240px;flex:0 0 240px;border:1px solid #3c3c3c;background:#1a1a1a;color:#9fd39f;border-radius:6px;padding:10px 12px;font:14px ui-monospace,SFMono-Regular,monospace;text-align:left;line-height:1.6}#masks{display:flex;justify-content:center;align-items:flex-start;gap:28px;padding:18px 16px 12px;flex-wrap:wrap}.mask{display:flex;flex-direction:column;align-items:center;gap:6px}.mask canvas{width:min(36vw,280px);height:auto;border:1px solid #3c3c3c;background:#000;image-rendering:pixelated}.mask div{color:#aaa;font-size:.85rem}
+#fc{max-width:980px;margin:0 auto 28px;padding:0 16px}#fc .panel{border:1px solid #3c3c3c;background:#1a1a1a;border-radius:6px;padding:14px 16px}#fc h2{margin:0 0 8px;font-size:1.1rem;font-weight:600}#fc .hint{color:#aaa;font-size:.85rem;margin:0 0 12px;line-height:1.45}#fc .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0 0 12px}#fc .pill{display:inline-block;border:1px solid #3c3c3c;border-radius:6px;padding:4px 10px;font:13px ui-monospace,SFMono-Regular,monospace;background:#141414}#fc .ok{color:#9fd39f;border-color:#2f5f2f}#fc .bad{color:#ff8f8f;border-color:#5f2f2f}#fc .warn{color:#e6c07b;border-color:#5f4f2f}#fc .motor{display:grid;grid-template-columns:88px 1fr 64px auto;gap:8px;align-items:center;margin:8px 0}#fc input[type=range]{width:100%}#fc .val{font:14px ui-monospace,SFMono-Regular,monospace;text-align:right}#fc .step{display:flex;gap:4px}#fc button{background:#222;color:#eee;border:1px solid #555;border-radius:6px;padding:8px 12px;font:14px system-ui;cursor:pointer}#fc button:disabled{opacity:.4;cursor:not-allowed}#fc button.danger{background:#3a1515;border-color:#8a3030;color:#ffb0b0}#fc button.go{background:#153a15;border-color:#308a30;color:#b0ffb0}#fc .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}@media(max-width:720px){#view{width:100%}#stats{width:100%;flex-basis:auto}#fc .motor{grid-template-columns:72px 1fr;grid-template-areas:"label val" "slider slider" "step step"}#fc .motor .label{grid-area:label}#fc .motor input{grid-area:slider}#fc .motor .val{grid-area:val}#fc .motor .step{grid-area:step}}
 </style></head><body><header><h1>ESP32 Camera Feed</h1></header>
 <div id="stage"><canvas id="view"></canvas><div id="stats"></div></div>
 <div id="masks"><div class="mask"><canvas id="greenmask"></canvas><div>Green mask</div></div><div class="mask"><canvas id="lasermask"></canvas><div>Laser mask</div></div></div>
+<section id="fc"><div class="panel">
+<h2>Stabilized Flight (STABILIZE)</h2>
+<p class="hint"><b>RC ≠ motor-test ≠ ESC.</b> STABILIZE holds attitude only — <b>no position hold</b>. Mixing stays on ArduPilot; per-motor RPM scales apply to <b>Motor Test only</b> — match mixed motors in flight via AM32 ESC config. <b>Revoke Flight = one-click FORCE DISARM</b>. Throttle 0.1% steps: 0→1100; 0.1–100%→1131–1900 (full RC3 stick ≠ 100% thrust).</p>
+<div class="row">
+<span id="flLink" class="pill bad">Link: —</span>
+<span id="flMode" class="pill">Mode: —</span>
+<span id="flArmed" class="pill">ARM: —</span>
+<span id="flFlight" class="pill">Flight: locked</span>
+<span id="flThr" class="pill">RC thr: 0%</span>
+<span id="flRcPwm" class="pill">RC µs: —</span>
+<span id="flMotOut" class="pill">Motors: —</span>
+<span id="flAtt" class="pill">R/P/Y: —</span>
+<span id="flStatus" class="pill">Status: —</span>
+</div>
+<div class="motor"><div class="label">Throttle</div><input id="thrSlider" type="range" min="0" max="1000" value="0" disabled><div class="val" id="thrVal">0.0%</div><div class="step"><button type="button" id="thrMinus" disabled>-1</button><button type="button" id="thrPlus" disabled>+1</button></div></div>
+<div class="actions">
+<button type="button" id="btnFlight" class="go">Authorize Flight</button>
+<button type="button" id="btnArm" disabled>ARM</button>
+<button type="button" id="btnFlightDisarm" class="danger" disabled>DISARM</button>
+<button type="button" id="btnThrZero" class="danger" disabled>Throttle 0%</button>
+</div>
+</div>
+<div class="panel" style="margin-top:14px">
+<h2>Motor Test (props off)</h2>
+<p class="hint">ArduPilot DO_MOTOR_TEST (one motor at a time). <b>Props off.</b> Logical cmd → sent PWM via per-motor scale: <code>sent = 1000 + (logical−1000) × scale</code>. Defaults M1–M3 = 1.00×, M4 = 0.60×. Scales apply to <b>motor test only</b> — not STABILIZE mixing. Equal eRPM ≠ equal thrust.</p>
+<div class="row">
+<span id="fcLink" class="pill bad">Link: —</span>
+<span id="fcArmed" class="pill">FC ARM: —</span>
+<span id="fcTest" class="pill">Motor test: locked</span>
+<span id="fcRpm" class="pill">eRPM: —</span>
+<span id="fcStatus" class="pill">Status: —</span>
+</div>
+<div class="motor"><div class="label">Master</div><input id="mMaster" type="range" min="1000" max="2000" value="1000" disabled><div class="val" id="vMaster">1000</div><div class="step"><button type="button" data-master="-10" disabled>-</button><button type="button" data-master="10" disabled>+</button></div></div>
+<div class="motor"><div class="label">Motor 1</div><input id="m1" type="range" min="1000" max="2000" value="1000" disabled><div class="val" id="v1">1000</div><div class="step"><button type="button" data-motor="1" data-delta="-10" disabled>-</button><button type="button" data-motor="1" data-delta="10" disabled>+</button></div></div>
+<div class="motor"><div class="label">scale1</div><input id="s1" type="range" min="500" max="1500" value="1000" disabled><div class="val" id="vs1">1.00×</div><div class="step"><button type="button" data-scale="1" data-delta="-25" disabled>-</button><button type="button" data-scale="1" data-delta="25" disabled>+</button></div></div>
+<div class="motor"><div class="label">Motor 2</div><input id="m2" type="range" min="1000" max="2000" value="1000" disabled><div class="val" id="v2">1000</div><div class="step"><button type="button" data-motor="2" data-delta="-10" disabled>-</button><button type="button" data-motor="2" data-delta="10" disabled>+</button></div></div>
+<div class="motor"><div class="label">scale2</div><input id="s2" type="range" min="500" max="1500" value="1000" disabled><div class="val" id="vs2">1.00×</div><div class="step"><button type="button" data-scale="2" data-delta="-25" disabled>-</button><button type="button" data-scale="2" data-delta="25" disabled>+</button></div></div>
+<div class="motor"><div class="label">Motor 3</div><input id="m3" type="range" min="1000" max="2000" value="1000" disabled><div class="val" id="v3">1000</div><div class="step"><button type="button" data-motor="3" data-delta="-10" disabled>-</button><button type="button" data-motor="3" data-delta="10" disabled>+</button></div></div>
+<div class="motor"><div class="label">scale3</div><input id="s3" type="range" min="500" max="1500" value="1000" disabled><div class="val" id="vs3">1.00×</div><div class="step"><button type="button" data-scale="3" data-delta="-25" disabled>-</button><button type="button" data-scale="3" data-delta="25" disabled>+</button></div></div>
+<div class="motor"><div class="label">Motor 4</div><input id="m4" type="range" min="1000" max="2000" value="1000" disabled><div class="val" id="v4">1000</div><div class="step"><button type="button" data-motor="4" data-delta="-10" disabled>-</button><button type="button" data-motor="4" data-delta="10" disabled>+</button></div></div>
+<div class="motor"><div class="label">scale4</div><input id="s4" type="range" min="500" max="1500" value="600" disabled><div class="val" id="vs4">0.60×</div><div class="step"><button type="button" data-scale="4" data-delta="-25" disabled>-</button><button type="button" data-scale="4" data-delta="25" disabled>+</button></div></div>
+<div class="row"><span id="fcSent" class="pill">Sent PWM: —</span></div>
+<div class="row"><span id="fcRef" class="pill">Ref eRPM (M1–M3): —</span><span id="fcDiff" class="pill">ΔeRPM: —</span><span id="fcCal" class="pill">Cal: fixed scales</span></div>
+<div class="actions">
+<button type="button" id="btnEnable" class="go">Authorize Motor Test</button>
+<button type="button" id="btnStop" class="danger" disabled>Stop Motors</button>
+<button type="button" id="btnMatchRpm" disabled>Suggest scales from eRPM</button>
+<button type="button" id="btnApplySuggest" class="go" disabled hidden>Apply suggested scales</button>
+<button type="button" id="btnCancelSuggest" disabled hidden>Cancel preview</button>
+<button type="button" id="btnDisarm" class="danger">DISARM / Lock</button>
+</div>
+<div class="row"><span id="fcSuggest" class="pill">Suggest: —</span></div>
+</div></section>
 <script>
 const canvas=document.getElementById('view'),ctx=canvas.getContext('2d',{alpha:false}),stats=document.getElementById('stats');
 const greenCanvas=document.getElementById('greenmask'),laserCanvas=document.getElementById('lasermask');
@@ -93,6 +150,61 @@ ctx.imageSmoothingEnabled=true;
 showStats(['Connecting to ESP32…']);
 async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff');const maskBytes=(w*h+7)>>3,maskAt=102+jpegLen;if(a.byteLength>=maskAt+maskBytes*2){const bytes=new Uint8Array(a);greenImg=drawMask(greenCanvas,greenCtx,greenImg,bytes.subarray(maskAt,maskAt+maskBytes),w,h,0,255,85);laserImg=drawMask(laserCanvas,laserCtx,laserImg,bytes.subarray(maskAt+maskBytes,maskAt+maskBytes*2),w,h,255,49,85);}shown++;const now=performance.now();if(now-last>1000){fpsText=(1000*shown/(now-last)).toFixed(1)+' display FPS';last=now;shown=0;}const heightAt=maskAt+maskBytes*2;const heightMm=a.byteLength>=heightAt+2?u16(v,heightAt):0;showStats([fpsText,greenCount+' green detected',(flags&2)?'laser found':'laser not found',...centerLines(v,greenCount,flags),heightMm?'Height: '+heightMm+' mm':'Height: —']);}catch(e){showStats([e.message]);await new Promise(r=>setTimeout(r,400));}}}
 setTimeout(loop,400);
+
+const motors=[1000,1000,1000,1000];
+const scales=[1000,1000,1000,600];
+let master=1000,testOn=false,flightOn=false,fcArmed=false,linked=false,posting=false,ignoreSync=false,thrPct=0,thrPosting=false,thrDirty=false,lastRpm=[0,0,0,0],escTelem=false,sampleRpm=[0,0,0,0],sampleLogical=[0,0,0,0],sampleValid=[false,false,false,false],pendingSuggest=null,lastSent=[1000,1000,1000,1000];
+const el={link:document.getElementById('fcLink'),armed:document.getElementById('fcArmed'),test:document.getElementById('fcTest'),rpm:document.getElementById('fcRpm'),sent:document.getElementById('fcSent'),ref:document.getElementById('fcRef'),diff:document.getElementById('fcDiff'),cal:document.getElementById('fcCal'),status:document.getElementById('fcStatus'),suggest:document.getElementById('fcSuggest'),disarm:document.getElementById('btnDisarm'),master:document.getElementById('mMaster'),vMaster:document.getElementById('vMaster'),enable:document.getElementById('btnEnable'),stop:document.getElementById('btnStop'),match:document.getElementById('btnMatchRpm'),applySuggest:document.getElementById('btnApplySuggest'),cancelSuggest:document.getElementById('btnCancelSuggest'),m:[document.getElementById('m1'),document.getElementById('m2'),document.getElementById('m3'),document.getElementById('m4')],v:[document.getElementById('v1'),document.getElementById('v2'),document.getElementById('v3'),document.getElementById('v4')],s:[document.getElementById('s1'),document.getElementById('s2'),document.getElementById('s3'),document.getElementById('s4')],vs:[document.getElementById('vs1'),document.getElementById('vs2'),document.getElementById('vs3'),document.getElementById('vs4')],flLink:document.getElementById('flLink'),flMode:document.getElementById('flMode'),flArmed:document.getElementById('flArmed'),flFlight:document.getElementById('flFlight'),flThr:document.getElementById('flThr'),flRcPwm:document.getElementById('flRcPwm'),flMotOut:document.getElementById('flMotOut'),flAtt:document.getElementById('flAtt'),flStatus:document.getElementById('flStatus'),thr:document.getElementById('thrSlider'),thrVal:document.getElementById('thrVal'),thrMinus:document.getElementById('thrMinus'),thrPlus:document.getElementById('thrPlus'),btnFlight:document.getElementById('btnFlight'),btnArm:document.getElementById('btnArm'),btnFlightDisarm:document.getElementById('btnFlightDisarm'),btnThrZero:document.getElementById('btnThrZero')};
+function clampMotor(v){return Math.max(1000,Math.min(2000,v|0))}
+function clampScale(v){return Math.max(500,Math.min(1500,v|0))}
+function clampThr(v){return Math.max(0,Math.min(1000,v|0))}
+function thrLabel(v){return (clampThr(v)/10).toFixed(1)+'%'}
+function scaleLabel(v){return (clampScale(v)/1000).toFixed(2)+'×'}
+function paint(){el.master.value=master;el.vMaster.textContent=master;for(let i=0;i<4;i++){el.m[i].value=motors[i];el.v[i].textContent=motors[i];el.s[i].value=scales[i];el.vs[i].textContent=scaleLabel(scales[i])}el.thr.value=thrPct;el.thrVal.textContent=thrLabel(thrPct)}
+function refreshSuggestChrome(){el.applySuggest.hidden=!pendingSuggest;el.cancelSuggest.hidden=!pendingSuggest;el.applySuggest.disabled=!pendingSuggest;el.cancelSuggest.disabled=!pendingSuggest}
+function clearLiveSuggestOnly(){pendingSuggest=null;el.applySuggest.hidden=true;el.applySuggest.disabled=true;el.cancelSuggest.hidden=true;el.cancelSuggest.disabled=true;if(el.suggest)el.suggest.textContent='Suggest: —';refreshSuggestChrome()}
+function clearSuggestPreview(){pendingSuggest=null;el.applySuggest.hidden=true;el.cancelSuggest.hidden=true;el.applySuggest.disabled=true;el.cancelSuggest.disabled=true;if(el.suggest)el.suggest.textContent='Suggest: —';refreshSuggestChrome()}
+function computeSuggestFromSamples(){const idxs=[];for(let i=0;i<4;i++){if(sampleValid[i]&&sampleRpm[i]>0&&sampleLogical[i]>1000)idxs.push(i)}if(idxs.length<2)return null;const groups={};for(const i of idxs){const c=sampleLogical[i];(groups[c]||(groups[c]=[])).push(i)}let best=null,bestCmd=0;for(const c of Object.keys(groups)){const g=groups[c];if(g.length>=2&&(!best||g.length>best.length)){best=g;bestCmd=+c}}if(!best)return null;const refIdx=best.includes(0)?0:best[0];const refRpm=sampleRpm[refIdx];const proposed=scales.slice();const lines=[];for(const i of best){proposed[i]=clampScale(Math.round(1000*refRpm/sampleRpm[i]));lines.push('M'+(i+1)+': eRPM '+sampleRpm[i]+' @cmd '+bestCmd+' → scale '+proposed[i]+' ('+scaleLabel(proposed[i])+')')}return{proposed,cmd:bestCmd,motors:best.slice(),lines}}
+function updateCalPills(){const live=escTelem?lastRpm:[0,0,0,0];const refLive=(live[0]>0&&live[1]>0&&live[2]>0)?Math.round((live[0]+live[1]+live[2])/3):0;el.ref.textContent=refLive?('Ref eRPM (M1–M3): '+refLive):'Ref eRPM (M1–M3): —';const diffs=live.map((r,i)=>r&&refLive?((r-refLive)>=0?'+':'')+(r-refLive):'—');el.diff.textContent='ΔeRPM: '+diffs.join('/');el.cal.textContent='Cal: fixed scales M4='+scaleLabel(scales[3])+' sent='+(lastSent[3]|0);el.cal.className='pill'}
+function syncControls(){const canTest=!!(testOn&&linked&&!flightOn);const canSuggest=!!(canTest&&escTelem&&computeSuggestFromSamples());el.master.disabled=!canTest;el.stop.disabled=!canTest;el.match.disabled=!canSuggest;refreshSuggestChrome();for(const s of el.m)s.disabled=!canTest;for(const s of el.s)s.disabled=!canTest;document.querySelectorAll('#fc [data-motor],#fc [data-master],#fc [data-scale]').forEach(b=>b.disabled=!canTest);el.enable.disabled=!!flightOn;el.enable.textContent=testOn?'Revoke Motor Test':'Authorize Motor Test';el.enable.className=testOn?'danger':'go';
+const canFlight=!!(flightOn&&linked&&!testOn);const canThr=!!(canFlight&&fcArmed);el.thr.disabled=!canThr;el.thrMinus.disabled=!canThr;el.thrPlus.disabled=!canThr;el.btnThrZero.disabled=!canThr;el.btnFlight.disabled=!!testOn;el.btnFlight.textContent=flightOn?'Revoke Flight':'Authorize Flight';el.btnFlight.className=flightOn?'danger':'go';el.btnArm.disabled=!(canFlight&&!fcArmed);el.btnArm.textContent=fcArmed?'ARMED':'ARM';el.btnFlightDisarm.disabled=!canFlight}
+async function api(path,body){const opt={method:body?'POST':'GET',cache:'no-store',headers:{}};if(body){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body)}const r=await fetch(path,opt);const t=await r.text();let j={};try{j=JSON.parse(t)}catch(e){}if(!r.ok)throw Error(j.error||t||('HTTP '+r.status));if(body&&j&&j.ok===false)throw Error(j.error||'Request failed');return j}
+async function pushMotors(){if(!testOn||!linked||posting)return;posting=true;ignoreSync=true;try{await api('/api/fc/motors',{motors:motors.slice()})}catch(e){el.status.textContent='Status: '+e.message;el.status.className='pill bad'}finally{posting=false;setTimeout(()=>{ignoreSync=false},300)}}
+async function pushScales(){if(!testOn||!linked||posting)return;posting=true;ignoreSync=true;try{await api('/api/fc/motor-scales',{scales:scales.slice()})}catch(e){el.status.textContent='Status: '+e.message;el.status.className='pill bad'}finally{posting=false;setTimeout(()=>{ignoreSync=false},300)}}
+async function pushThr(){if(!flightOn||!linked||!fcArmed)return;if(thrPosting){thrDirty=true;return}thrPosting=true;ignoreSync=true;try{for(;;){if(!flightOn||!fcArmed){thrDirty=false;break}thrDirty=false;const send=thrPct;await api('/api/fc/throttle',{pct:send});if(!flightOn||!fcArmed){thrDirty=false;break}if(!thrDirty&&thrPct===send)break}}catch(e){el.flStatus.textContent='Status: '+e.message;el.flStatus.className='pill bad'}finally{thrPosting=false;thrDirty=false;setTimeout(()=>{ignoreSync=false},200)}}
+function applyMaster(v){master=clampMotor(v);for(let i=0;i<4;i++)motors[i]=master;paint();pushMotors()}
+function applyMotor(i,v){motors[i]=clampMotor(v);master=Math.min(...motors);paint();pushMotors()}
+function applyScale(i,v){scales[i]=clampScale(v);paint();pushScales()}
+function applyThr(v){thrPct=clampThr(v);paint();pushThr()}
+el.master.addEventListener('input',()=>applyMaster(+el.master.value));
+el.m.forEach((s,i)=>s.addEventListener('input',()=>applyMotor(i,+s.value)));
+el.s.forEach((s,i)=>s.addEventListener('input',()=>applyScale(i,+s.value)));
+document.querySelectorAll('#fc [data-master]').forEach(b=>b.addEventListener('click',()=>applyMaster(master+(+b.dataset.master))));
+document.querySelectorAll('#fc [data-motor]').forEach(b=>b.addEventListener('click',()=>{const i=(+b.dataset.motor)-1;applyMotor(i,motors[i]+(+b.dataset.delta))}));
+document.querySelectorAll('#fc [data-scale]').forEach(b=>b.addEventListener('click',()=>{const i=(+b.dataset.scale)-1;applyScale(i,scales[i]+(+b.dataset.delta))}));
+el.thr.addEventListener('input',()=>applyThr(+el.thr.value));
+el.thrMinus.addEventListener('click',()=>applyThr(thrPct-10));
+el.thrPlus.addEventListener('click',()=>applyThr(thrPct+10));
+el.btnThrZero.addEventListener('click',()=>applyThr(0));
+el.disarm.addEventListener('click',async()=>{try{await api('/api/fc/disarm',{});testOn=false;flightOn=false;fcArmed=false;thrPct=0;master=1000;motors.fill(1000);clearSuggestPreview();paint();syncControls()}catch(e){alert(e.message)}});
+el.enable.addEventListener('click',async()=>{try{if(!testOn){if(!linked){alert('FC link offline');return}if(flightOn){alert('Revoke flight first');return}if(!confirm('Props OFF. Authorize motor test?'))return;await api('/api/fc/motor-test',{enable:true});testOn=true;await pushScales()}else{await api('/api/fc/motor-test',{enable:false});testOn=false;master=1000;motors.fill(1000);clearSuggestPreview();paint()}syncControls()}catch(e){testOn=false;syncControls();alert(e.message)}});
+el.stop.addEventListener('click',async()=>{master=1000;motors.fill(1000);clearSuggestPreview();paint();try{await api('/api/fc/stop',{})}catch(e){alert(e.message)}});
+el.match.addEventListener('click',()=>{if(!escTelem){alert('No fresh ESC eRPM (telem >1s old or missing)');clearSuggestPreview();syncControls();return}const sug=computeSuggestFromSamples();if(!sug){alert('Need ≥2 motors sampled at the SAME logical cmd (spin each at the same cmd; Stop/Revoke/Disarm clears samples).');clearSuggestPreview();syncControls();return}pendingSuggest=sug;el.suggest.textContent='Preview @cmd '+sug.cmd+': '+sug.lines.join(' | ');syncControls()});
+el.cancelSuggest.addEventListener('click',()=>{clearSuggestPreview();syncControls()});
+el.applySuggest.addEventListener('click',async()=>{if(!pendingSuggest)return;if(!confirm('Apply these scales to motor test only?\n\n'+pendingSuggest.lines.join('\n')+'\n\nDoes NOT change ArduPilot mixing/PID. Equal RPM ≠ equal thrust.'))return;for(let i=0;i<4;i++)scales[i]=pendingSuggest.proposed[i];clearSuggestPreview();paint();await pushScales();syncControls()});
+el.btnFlight.addEventListener('click',async()=>{try{if(!flightOn){if(!linked){alert('FC link offline');return}if(testOn){alert('Revoke motor test first');return}if(!confirm('Authorize STABILIZE flight?\n\nArduPilot will mix motors. Throttle starts at 0%. Explicit ARM required.\nProps off until arm/comms verified.'))return;await api('/api/fc/flight',{enable:true});flightOn=true;thrPct=0;thrDirty=false;paint();syncControls()}else{thrPct=0;thrDirty=false;flightOn=false;paint();syncControls();try{await api('/api/fc/flight',{enable:false});fcArmed=false;thrPct=0;thrDirty=false;paint();syncControls()}catch(e){thrPct=0;thrDirty=false;flightOn=false;paint();syncControls();alert('FORCE DISARM FAILED: '+e.message);}}}catch(e){flightOn=false;thrPct=0;thrDirty=false;syncControls();alert(e.message)}});
+el.btnArm.addEventListener('click',async()=>{try{if(!confirm('ARM in STABILIZE? Throttle must stay at 0% until ready.'))return;thrPct=0;paint();await api('/api/fc/arm',{arm:true});thrPct=0;fcArmed=true;paint();syncControls();try{await api('/api/fc/throttle',{pct:0})}catch(e){}}catch(e){alert(e.message)}});
+el.btnFlightDisarm.addEventListener('click',async()=>{try{thrPct=0;paint();await api('/api/fc/arm',{arm:false});fcArmed=false;syncControls()}catch(e){alert(e.message)}});
+async function pollFc(){while(true){try{const s=await api('/api/fc/status');linked=!!s.fc_connected;testOn=!!s.motor_test_enabled;flightOn=!!s.flight_enabled;fcArmed=!!s.fc_armed;escTelem=!!s.esc_telem_valid;lastRpm=Array.isArray(s.esc_rpm)?s.esc_rpm.map(x=>x|0):[0,0,0,0];sampleRpm=Array.isArray(s.rpm_sample_rpm)?s.rpm_sample_rpm.map(x=>x|0):[0,0,0,0];sampleLogical=Array.isArray(s.rpm_sample_logical)?s.rpm_sample_logical.map(x=>x|0):[0,0,0,0];sampleValid=Array.isArray(s.rpm_sample_valid)?s.rpm_sample_valid.map(x=>!!x):[false,false,false,false];if((!escTelem||!testOn)&&pendingSuggest)clearLiveSuggestOnly();
+el.link.textContent='Link: '+(linked?(s.fc_variant||'OK'):'offline');el.link.className='pill '+(linked?'ok':'bad');el.armed.textContent='FC ARM: '+(s.fc_armed?'ARMED':'disarmed');el.armed.className='pill '+(s.fc_armed?'warn':'ok');el.test.textContent='Motor test: '+(testOn?'ON':'locked');el.test.className='pill '+(testOn?'warn':'');
+el.rpm.textContent=escTelem?('eRPM: '+lastRpm.join('/')):'eRPM: — (stale/missing)';el.rpm.className='pill '+(escTelem?'ok':'');
+const sent=Array.isArray(s.motors_sent)?s.motors_sent:[0,0,0,0];lastSent=sent.map(x=>x|0);el.sent.textContent='Sent PWM: '+(sent[0]|0)+'/'+(sent[1]|0)+'/'+(sent[2]|0)+'/'+(sent[3]|0);
+updateCalPills();
+el.status.textContent='Status: '+(s.status||'—');el.status.className='pill '+(linked?'':'bad');
+if(!pendingSuggest){const n=sampleValid.filter(Boolean).length;el.suggest.textContent=n?('Samples: '+[0,1,2,3].filter(i=>sampleValid[i]).map(i=>'M'+(i+1)+'@'+sampleLogical[i]+'='+sampleRpm[i]).join(' ')):('Suggest: —');}
+el.flLink.textContent='Link: '+(linked?(s.fc_variant||'OK'):'offline');el.flLink.className='pill '+(linked?'ok':'bad');el.flMode.textContent='Mode: '+(s.flight_mode||'—');el.flMode.className='pill '+(s.flight_mode==='STABILIZE'?'ok':'');el.flArmed.textContent='ARM: '+(s.fc_armed?'ARMED':'disarmed');el.flArmed.className='pill '+(s.fc_armed?'warn':'ok');el.flFlight.textContent='Flight: '+(flightOn?'ON':'locked');el.flFlight.className='pill '+(flightOn?'warn':'');el.flThr.textContent='RC thr: '+thrLabel(s.throttle_pct|0);el.flRcPwm.textContent='RC µs: '+(s.rc_thr_pwm|0);const mo=Array.isArray(s.motor_out)?s.motor_out:[0,0,0,0];el.flMotOut.textContent='Motors: '+(mo[0]|0)+'/'+(mo[1]|0)+'/'+(mo[2]|0)+'/'+(mo[3]|0);el.flAtt.textContent='R/P/Y: '+(Number(s.roll_deg||0).toFixed(1))+' / '+(Number(s.pitch_deg||0).toFixed(1))+' / '+(Number(s.yaw_deg||0).toFixed(1));el.flStatus.textContent='Status: '+(s.status||'—');el.flStatus.className='pill '+(linked?'':'bad');
+syncControls();if(!ignoreSync&&!posting&&testOn&&Array.isArray(s.motors)){for(let i=0;i<4;i++){motors[i]=clampMotor(s.motors[i]||1000);if(Array.isArray(s.motor_scale))scales[i]=clampScale(s.motor_scale[i]||1000)}master=clampMotor(s.master||Math.min(...motors));paint()}if(!ignoreSync&&!thrPosting&&flightOn){thrPct=fcArmed?clampThr(s.throttle_pct|0):0;paint()}}catch(e){linked=false;testOn=false;flightOn=false;escTelem=false;sampleValid=[false,false,false,false];clearSuggestPreview();el.link.textContent='Link: error';el.link.className='pill bad';el.flLink.textContent='Link: error';el.flLink.className='pill bad';el.status.textContent='Status: '+e.message;el.flStatus.textContent='Status: '+e.message;syncControls()}await new Promise(r=>setTimeout(r,400))}}
+paint();syncControls();setTimeout(pollFc,500);
 </script></body></html>)HTML";
 
 const char APPLE_CAPTIVE_HTML[] =
@@ -276,6 +388,312 @@ esp_err_t send_in_chunks(httpd_req_t *req, const uint8_t *data, size_t len)
         offset += n;
     }
     return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
+esp_err_t read_body(httpd_req_t *req, char *buf, size_t cap)
+{
+    if (!buf || cap < 2) return ESP_ERR_INVALID_ARG;
+    const size_t total = req->content_len;
+    if (total >= cap) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body too large");
+        return ESP_FAIL;
+    }
+    size_t got = 0;
+    while (got < total) {
+        const int n = httpd_req_recv(req, buf + got, total - got);
+        if (n <= 0) {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Body read failed");
+            return ESP_FAIL;
+        }
+        got += (size_t)n;
+    }
+    buf[got] = 0;
+    return ESP_OK;
+}
+
+bool json_get_bool(const char *json, const char *key, bool *out)
+{
+    if (!json || !key || !out) return false;
+    char pattern[48];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *p = strstr(json, pattern);
+    if (!p) return false;
+    p = strchr(p + strlen(pattern), ':');
+    if (!p) return false;
+    ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (!strncmp(p, "true", 4)) {
+        *out = true;
+        return true;
+    }
+    if (!strncmp(p, "false", 5)) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+bool json_get_motors(const char *json, uint16_t motors[FC_MOTOR_COUNT])
+{
+    if (!json || !motors) return false;
+    const char *p = strstr(json, "\"motors\"");
+    if (!p) return false;
+    p = strchr(p, '[');
+    if (!p) return false;
+    ++p;
+    for (int i = 0; i < FC_MOTOR_COUNT; ++i) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        char *end = nullptr;
+        const long value = strtol(p, &end, 10);
+        if (end == p) return false;
+        if (value < FC_MOTOR_MIN || value > FC_MOTOR_MAX) return false;
+        motors[i] = (uint16_t)value;
+        p = end;
+    }
+    return true;
+}
+
+bool json_get_scales(const char *json, uint16_t scales[FC_MOTOR_COUNT])
+{
+    if (!json || !scales) return false;
+    const char *p = strstr(json, "\"scales\"");
+    if (!p) return false;
+    p = strchr(p, '[');
+    if (!p) return false;
+    ++p;
+    for (int i = 0; i < FC_MOTOR_COUNT; ++i) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        char *end = nullptr;
+        const long value = strtol(p, &end, 10);
+        if (end == p) return false;
+        if (value < FC_MOTOR_SCALE_MIN || value > FC_MOTOR_SCALE_MAX) return false;
+        scales[i] = (uint16_t)value;
+        p = end;
+    }
+    return true;
+}
+
+bool json_get_int(const char *json, const char *key, long *out)
+{
+    if (!json || !key || !out) return false;
+    char pattern[48];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *p = strstr(json, pattern);
+    if (!p) return false;
+    p = strchr(p + strlen(pattern), ':');
+    if (!p) return false;
+    ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    char *end = nullptr;
+    const long value = strtol(p, &end, 10);
+    if (end == p) return false;
+    *out = value;
+    return true;
+}
+
+esp_err_t send_json(httpd_req_t *req, const char *json)
+{
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t fc_status_handler(httpd_req_t *req)
+{
+    fc_command_status_t st = {};
+    fc_command_centre_get_status(&st);
+    uint16_t master = st.motors[0];
+    for (int i = 1; i < FC_MOTOR_COUNT; ++i) {
+        if (st.motors[i] < master) master = st.motors[i];
+    }
+    fc_mav_esc_telem_diag_t ed = {};
+    fc_mavlink_get_esc_telem_diag(&ed);
+    char json[2200];
+    snprintf(json, sizeof(json),
+             "{\"uart_ready\":%s,\"fc_connected\":%s,\"fc_armed\":%s,"
+             "\"motor_test_enabled\":%s,\"flight_enabled\":%s,"
+             "\"msp_arming_allowed\":%s,\"motors_allowed\":%s,"
+             "\"fc_variant\":\"%s\",\"flight_mode\":\"%s\",\"status\":\"%s\","
+             "\"uart_tx\":%d,\"uart_rx\":%d,"
+             "\"throttle_pct\":%u,\"rc_thr_pwm\":%u,"
+             "\"roll_deg\":%.2f,\"pitch_deg\":%.2f,\"yaw_deg\":%.2f,"
+             "\"master\":%u,\"motors\":[%u,%u,%u,%u],"
+             "\"motors_sent\":[%u,%u,%u,%u],"
+             "\"motor_scale\":[%u,%u,%u,%u],"
+             "\"esc_telem_valid\":%s,\"esc_rpm\":[%u,%u,%u,%u],"
+             "\"rpm_sample_rpm\":[%u,%u,%u,%u],"
+             "\"rpm_sample_logical\":[%u,%u,%u,%u],"
+             "\"rpm_sample_valid\":[%s,%s,%s,%s],"
+             "\"esc_diag\":{\"frames\":%u,\"ok\":%u,\"short\":%u,\"crc_fail\":%u,"
+             "\"expire\":%u,\"last_len\":%u,\"last_rx_ms\":%u,"
+             "\"last_rpm\":[%u,%u,%u,%u]},"
+             "\"motor_out\":[%u,%u,%u,%u]}",
+             st.uart_ready ? "true" : "false",
+             st.fc_connected ? "true" : "false",
+             st.fc_armed ? "true" : "false",
+             st.motor_test_enabled ? "true" : "false",
+             st.flight_enabled ? "true" : "false",
+             st.msp_arming_allowed ? "true" : "false",
+             st.motors_allowed ? "true" : "false",
+             st.fc_variant[0] ? st.fc_variant : "",
+             st.flight_mode[0] ? st.flight_mode : "—",
+             st.status_text,
+             FC_UART_TX_GPIO, FC_UART_RX_GPIO,
+             (unsigned)st.throttle_pct,
+             (unsigned)st.rc_thr_pwm,
+             (double)st.roll_deg, (double)st.pitch_deg, (double)st.yaw_deg,
+             (unsigned)master,
+             (unsigned)st.motors[0], (unsigned)st.motors[1],
+             (unsigned)st.motors[2], (unsigned)st.motors[3],
+             (unsigned)st.motors_sent[0], (unsigned)st.motors_sent[1],
+             (unsigned)st.motors_sent[2], (unsigned)st.motors_sent[3],
+             (unsigned)st.motor_scale[0], (unsigned)st.motor_scale[1],
+             (unsigned)st.motor_scale[2], (unsigned)st.motor_scale[3],
+             st.esc_telem_valid ? "true" : "false",
+             (unsigned)st.esc_rpm[0], (unsigned)st.esc_rpm[1],
+             (unsigned)st.esc_rpm[2], (unsigned)st.esc_rpm[3],
+             (unsigned)st.rpm_sample_rpm[0], (unsigned)st.rpm_sample_rpm[1],
+             (unsigned)st.rpm_sample_rpm[2], (unsigned)st.rpm_sample_rpm[3],
+             (unsigned)st.rpm_sample_logical[0], (unsigned)st.rpm_sample_logical[1],
+             (unsigned)st.rpm_sample_logical[2], (unsigned)st.rpm_sample_logical[3],
+             st.rpm_sample_valid[0] ? "true" : "false",
+             st.rpm_sample_valid[1] ? "true" : "false",
+             st.rpm_sample_valid[2] ? "true" : "false",
+             st.rpm_sample_valid[3] ? "true" : "false",
+             (unsigned)ed.rx_frames, (unsigned)ed.rx_accepted,
+             (unsigned)ed.rx_short, (unsigned)ed.rx_crc_fail,
+             (unsigned)ed.expire_count, (unsigned)ed.last_payload_len,
+             (unsigned)ed.last_rx_ms,
+             (unsigned)ed.last_rpm[0], (unsigned)ed.last_rpm[1],
+             (unsigned)ed.last_rpm[2], (unsigned)ed.last_rpm[3],
+             (unsigned)st.motor_out[0], (unsigned)st.motor_out[1],
+             (unsigned)st.motor_out[2], (unsigned)st.motor_out[3]);
+    return send_json(req, json);
+}
+
+esp_err_t fc_motor_test_handler(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
+    bool enable = false;
+    if (!json_get_bool(body, "enable", &enable)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":false,\"error\":\"enable bool required\"}");
+    }
+    if (!fc_command_centre_set_motor_test(enable)) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return send_json(req, "{\"ok\":false,\"error\":\"FC offline or MSP authorize failed\"}");
+    }
+    return send_json(req, "{\"ok\":true}");
+}
+
+esp_err_t fc_motors_handler(httpd_req_t *req)
+{
+    char body[160];
+    if (read_body(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
+    uint16_t motors[FC_MOTOR_COUNT] = {
+        FC_MOTOR_MIN, FC_MOTOR_MIN, FC_MOTOR_MIN, FC_MOTOR_MIN};
+    if (!json_get_motors(body, motors)) {
+        return send_json(req, "{\"ok\":false,\"error\":\"motors[4] 1000-2000 required\"}");
+    }
+    if (!fc_command_centre_set_motors(motors)) {
+        return send_json(req, "{\"ok\":false,\"error\":\"Motor test not enabled\"}");
+    }
+    return send_json(req, "{\"ok\":true}");
+}
+
+esp_err_t fc_motor_scales_handler(httpd_req_t *req)
+{
+    char body[160];
+    if (read_body(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
+    uint16_t scales[FC_MOTOR_COUNT] = {
+        FC_MOTOR_SCALE_UNITY, FC_MOTOR_SCALE_UNITY,
+        FC_MOTOR_SCALE_UNITY, FC_MOTOR_SCALE_M4_DEFAULT};
+    if (!json_get_scales(body, scales)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":false,\"error\":\"scales[4] 500-1500 required\"}");
+    }
+    if (!fc_command_centre_set_motor_scales(scales)) {
+        return send_json(req, "{\"ok\":false,\"error\":\"Could not set motor scales\"}");
+    }
+    return send_json(req, "{\"ok\":true}");
+}
+
+esp_err_t fc_stop_handler(httpd_req_t *req)
+{
+    char body[64];
+    if (req->content_len > 0 && read_body(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
+    fc_command_centre_stop_motors();
+    return send_json(req, "{\"ok\":true}");
+}
+
+esp_err_t fc_disarm_handler(httpd_req_t *req)
+{
+    char body[64];
+    if (req->content_len > 0 && read_body(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
+    const bool ok = fc_command_centre_disarm();
+    return send_json(req, ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Disarm failed\"}");
+}
+
+esp_err_t fc_flight_handler(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
+    bool enable = false;
+    if (!json_get_bool(body, "enable", &enable)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":false,\"error\":\"enable bool required\"}");
+    }
+    if (!fc_command_centre_set_flight(enable)) {
+        httpd_resp_set_status(req, "409 Conflict");
+        if (!enable) {
+            return send_json(req,
+                "{\"ok\":false,\"error\":\"FORCE DISARM failed (no/rejected ACK) — "
+                "RC thr stopped; check FC ARM — motors may still be running\"}");
+        }
+        return send_json(req, "{\"ok\":false,\"error\":\"Flight authorize failed (link/mode/motor-test)\"}");
+    }
+    return send_json(req, "{\"ok\":true}");
+}
+
+esp_err_t fc_throttle_handler(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
+    long pct = 0;
+    if (!json_get_int(body, "pct", &pct) || pct < 0 || pct > 1000) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":false,\"error\":\"pct 0-1000 (0.1% units) required\"}");
+    }
+    if (!fc_command_centre_set_throttle((uint16_t)pct)) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return send_json(req, "{\"ok\":false,\"error\":\"Throttle rejected (arm/flight required)\"}");
+    }
+    return send_json(req, "{\"ok\":true}");
+}
+
+esp_err_t fc_arm_handler(httpd_req_t *req)
+{
+    char body[128];
+    if (read_body(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
+    bool arm = false;
+    if (!json_get_bool(body, "arm", &arm)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\"ok\":false,\"error\":\"arm bool required\"}");
+    }
+    if (!fc_command_centre_arm(arm)) {
+        fc_command_status_t st = {};
+        fc_command_centre_get_status(&st);
+        char json[220];
+        snprintf(json, sizeof(json),
+                 "{\"ok\":false,\"error\":\"%s\"}",
+                 st.status_text[0] ? st.status_text
+                                   : "Arm/disarm rejected — check PreArm on FC");
+        httpd_resp_set_status(req, "409 Conflict");
+        return send_json(req, json);
+    }
+    return send_json(req, "{\"ok\":true}");
 }
 
 esp_err_t frame_handler(httpd_req_t *req)
@@ -532,7 +950,7 @@ extern "C" bool web_server_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.stack_size = 8192;
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 24;
     // Leave sockets for the DNS responder. The HTTP server also keeps three
     // sockets for itself, and lwIP only has ten total.
     config.max_open_sockets = 4;
@@ -547,6 +965,15 @@ extern "C" bool web_server_start(void)
     const httpd_uri_t uris[] = {
         {.uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = nullptr},
         {.uri = "/frame", .method = HTTP_GET, .handler = frame_handler, .user_ctx = nullptr},
+        {.uri = "/api/fc/status", .method = HTTP_GET, .handler = fc_status_handler, .user_ctx = nullptr},
+        {.uri = "/api/fc/motor-test", .method = HTTP_POST, .handler = fc_motor_test_handler, .user_ctx = nullptr},
+        {.uri = "/api/fc/motors", .method = HTTP_POST, .handler = fc_motors_handler, .user_ctx = nullptr},
+        {.uri = "/api/fc/motor-scales", .method = HTTP_POST, .handler = fc_motor_scales_handler, .user_ctx = nullptr},
+        {.uri = "/api/fc/stop", .method = HTTP_POST, .handler = fc_stop_handler, .user_ctx = nullptr},
+        {.uri = "/api/fc/disarm", .method = HTTP_POST, .handler = fc_disarm_handler, .user_ctx = nullptr},
+        {.uri = "/api/fc/flight", .method = HTTP_POST, .handler = fc_flight_handler, .user_ctx = nullptr},
+        {.uri = "/api/fc/throttle", .method = HTTP_POST, .handler = fc_throttle_handler, .user_ctx = nullptr},
+        {.uri = "/api/fc/arm", .method = HTTP_POST, .handler = fc_arm_handler, .user_ctx = nullptr},
         {.uri = "/hotspot-detect.html", .method = HTTP_GET, .handler = apple_captive_handler, .user_ctx = nullptr},
         {.uri = "/hotspotdetect.html", .method = HTTP_GET, .handler = apple_captive_handler, .user_ctx = nullptr},
         {.uri = "/library/test/success.html", .method = HTTP_GET, .handler = apple_captive_handler, .user_ctx = nullptr},

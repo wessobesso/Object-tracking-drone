@@ -20,9 +20,35 @@
 
 #include "esp_camera.h"
 #include "detection_api.h"
+#include "fc_command_centre.h"
 #include "web_server.h"
 
-#ifdef CONFIG_CAMERA_MODULE_ESP_EYE
+#if defined(CONFIG_CAMERA_MODULE_FREENOVE_S3_WROOM) || defined(CONFIG_CAMERA_MODULE_ESP_S3_EYE)
+#if defined(CONFIG_CAMERA_MODULE_FREENOVE_S3_WROOM)
+#define CAMERA_MODULE_NAME "Freenove ESP32-S3-WROOM"
+#else
+#define CAMERA_MODULE_NAME "ESP-S3-EYE"
+#endif
+// Freenove ESP32-S3-WROOM camera pinout matches ESP-S3-EYE.
+#define CAM_PIN_PWDN    -1 //power down is not used
+#define CAM_PIN_RESET   -1 //software reset will be performed
+#define CAM_PIN_XCLK    15
+#define CAM_PIN_SIOD    4
+#define CAM_PIN_SIOC    5
+
+#define CAM_PIN_D7      16
+#define CAM_PIN_D6      17
+#define CAM_PIN_D5      18
+#define CAM_PIN_D4      12
+#define CAM_PIN_D3      10
+#define CAM_PIN_D2      8
+#define CAM_PIN_D1      9
+#define CAM_PIN_D0       11
+#define CAM_PIN_VSYNC   6
+#define CAM_PIN_HREF    7
+#define CAM_PIN_PCLK    13
+
+#elif CONFIG_CAMERA_MODULE_ESP_EYE
 #define CAMERA_MODULE_NAME "ESP-EYE"
 
 #define CAM_PIN_PWDN    -1 //power down is not used
@@ -43,27 +69,7 @@
 #define CAM_PIN_HREF    27
 #define CAM_PIN_PCLK    25
 
-#elif CONFIG_CAMERA_MODULE_ESP_S3_EYE
-#define CAMERA_MODULE_NAME "ESP-S3-EYE"
-#define CAM_PIN_PWDN    -1 //power down is not used
-#define CAM_PIN_RESET   -1 //software reset will be performed
-#define CAM_PIN_XCLK    15
-#define CAM_PIN_SIOD    4
-#define CAM_PIN_SIOC    5
-
-#define CAM_PIN_D7      16
-#define CAM_PIN_D6      17
-#define CAM_PIN_D5      18
-#define CAM_PIN_D4      12
-#define CAM_PIN_D3      10
-#define CAM_PIN_D2      8
-#define CAM_PIN_D1      9
-#define CAM_PIN_D0       11
-#define CAM_PIN_VSYNC   6
-#define CAM_PIN_HREF    7
-#define CAM_PIN_PCLK    13
-
-#else // 
+#else // CONFIG_CAMERA_MODULE_AI_THINKER
 
 #define CAMERA_MODULE_NAME "AI-THINKER"
 
@@ -214,7 +220,7 @@ static void detection_task(void *arg)
 
 extern "C" void app_main(void)
 {
-    printf("Starting RGB565 green and laser detector\n");
+    printf("Starting RGB565 green and laser detector on %s\n", CAMERA_MODULE_NAME);
 #ifdef CONFIG_IDF_TARGET_ARCH_XTENSA
 
     esp_err_t err = esp_camera_init(&camera_config);
@@ -240,6 +246,9 @@ extern "C" void app_main(void)
     }
     if (!web_server_start()) {
         ESP_LOGE("WebCam", "Live-view AP failed to start; detector will continue without Wi-Fi");
+    }
+    if (!fc_command_centre_start()) {
+        ESP_LOGW("FcCmd", "Flight-controller MSP link failed to start; camera UI still available");
     }
     sensor_t *s = esp_camera_sensor_get();
     ESP_LOGI("CAM", "Camera sensor %2.2x %2.2x %4.4x %2.2x", s->id.MIDH, s->id.MIDL, s->id.PID, s->id.VER);
