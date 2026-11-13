@@ -48,11 +48,23 @@ typedef struct {
     bool found;
 } camera_center_point_t;
 
+// Scene brightness for manual exposure control. mean_v is whole-frame
+// average max-channel (0..255). bright_v / dark_v are the brightest and
+// darkest quadrant means — used when one side of the ground is lit more
+// than the other. hot_permille is laser-white pixels per thousand.
+typedef struct {
+    uint8_t mean_v;
+    uint8_t bright_v;
+    uint8_t dark_v;
+    uint16_t hot_permille;
+} camera_scene_stats_t;
+
 bool custom_detection_init(int width, int height);
 void custom_detection_get_centers(camera_center_point_t *green,
                                   camera_center_point_t *laser);
 void custom_detection_process(const uint16_t *pixels, int width, int height,
                               camera_detection_summary_t *summary);
+void custom_detection_scene_stats(camera_scene_stats_t *stats);
 // Packed test views of the same color tests the detector uses. One bit per
 // pixel, row-major, bit 0 of each byte first. Green is the green test; laser
 // is the bright low-saturation test, not a red mask.

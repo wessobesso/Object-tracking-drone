@@ -137,6 +137,101 @@ typedef struct {
 
 static QueueHandle_t frame_queue;
 
+// Manual exposure auto-nudge for GC0308. Starts at the dark-room tune
+// point (290). Prefer the brightest quadrant when deciding to dim so a
+// bright half of the ground does not get averaged away by a dark half.
+// Never raise exposure if that bright side is already near the high limit.
+static constexpr int EXPOSURE_DEFAULT = 290;
+static constexpr int EXPOSURE_MIN = 50;
+static constexpr int EXPOSURE_MAX = 400;
+static constexpr int EXPOSURE_STEP = 20;
+static constexpr int AE_CHECK_EVERY_N_FRAMES = 4;
+// Quadrant means (0..255 max-channel). Protect highlights first.
+static constexpr uint8_t AE_BRIGHT_V_HIGH = 110;
+static constexpr uint8_t AE_DARK_V_LOW = 55;
+// Only raise for a dark side if the bright side still has headroom.
+static constexpr uint8_t AE_BRIGHT_HEADROOM = 95;
+// Secondary: laser-white flood (~1.5%+ of sample).
+static constexpr uint16_t AE_HOT_PERMILLE_HIGH = 15;
+// Gain 24 made wood speculars look like the laser. 10 keeps the real spot
+// while dropping most table glints below laser_v_min.
+static constexpr int AE_GAIN = 10;
+
+static int g_exposure = EXPOSURE_DEFAULT;
+static bool g_auto_exposure = false;
+static uint8_t g_ae_bright_v = 0;
+static uint8_t g_ae_dark_v = 0;
+static uint16_t g_ae_hot_permille = 0;
+
+extern "C" int greenlaser_current_exposure(void)
+{
+    return g_exposure;
+}
+
+extern "C" void greenlaser_ae_telemetry(uint8_t *bright_v, uint8_t *dark_v,
+                                        uint16_t *hot_permille)
+{
+    if (bright_v) *bright_v = g_ae_bright_v;
+    if (dark_v) *dark_v = g_ae_dark_v;
+    if (hot_permille) *hot_permille = g_ae_hot_permille;
+}
+
+static void apply_gc0308_exposure(sensor_t *s, int exposure)
+{
+    if (!s) return;
+    if (exposure < EXPOSURE_MIN) exposure = EXPOSURE_MIN;
+    if (exposure > EXPOSURE_MAX) exposure = EXPOSURE_MAX;
+    g_exposure = exposure;
+    s->set_aec_value(s, exposure);
+    s->set_reg(s, 0xfe, 0xff, 0x00);
+    s->set_reg(s, 0x03, 0xff, (exposure >> 8) & 0x0f);
+    s->set_reg(s, 0x04, 0xff, exposure & 0xff);
+}
+
+static void auto_exposure_nudge(void)
+{
+    if (!g_auto_exposure) return;
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s || s->id.PID != GC0308_PID) return;
+
+    camera_scene_stats_t stats = {};
+    custom_detection_scene_stats(&stats);
+    g_ae_bright_v = stats.bright_v;
+    g_ae_dark_v = stats.dark_v;
+    g_ae_hot_permille = stats.hot_permille;
+
+    int next = g_exposure;
+    const bool too_bright =
+        stats.bright_v >= AE_BRIGHT_V_HIGH ||
+        stats.hot_permille >= AE_HOT_PERMILLE_HIGH;
+    // Raise only when the dark side needs it and the bright side can take it.
+    const bool too_dark =
+        stats.dark_v <= AE_DARK_V_LOW &&
+        stats.bright_v < AE_BRIGHT_HEADROOM &&
+        !too_bright;
+    if (too_bright) {
+        next = g_exposure - EXPOSURE_STEP;
+    } else if (too_dark) {
+        next = g_exposure + EXPOSURE_STEP;
+    }
+
+    if (next < EXPOSURE_MIN) next = EXPOSURE_MIN;
+    if (next > EXPOSURE_MAX) next = EXPOSURE_MAX;
+
+    if (next != g_exposure) {
+        apply_gc0308_exposure(s, next);
+        ESP_LOGI("CAM", "Auto exposure -> %d (bright=%u dark=%u mean=%u hot=%u/1000)",
+                 g_exposure, stats.bright_v, stats.dark_v, stats.mean_v,
+                 stats.hot_permille);
+    } else {
+        ESP_LOGI("CAM", "Auto exposure hold %d (bright=%u dark=%u mean=%u hot=%u/1000)%s",
+                 g_exposure, stats.bright_v, stats.dark_v, stats.mean_v,
+                 stats.hot_permille,
+                 too_bright ? " at MIN/still bright" :
+                 (too_dark ? " at MAX/still dark" : ""));
+    }
+}
+
 static void camera_capture_task(void *arg)
 {
     (void)arg;
@@ -180,6 +275,7 @@ static void detection_task(void *arg)
     int64_t first_us = 0;
     int64_t detect_total_us = 0;
     uint32_t short_frame_warnings = 0;
+    uint32_t ae_frames = 0;
     while (true) {
         if (xQueueReceive(frame_queue, &item, portMAX_DELAY) != pdTRUE) continue;
         const size_t expected_bytes = (size_t)item.fb->width * item.fb->height * sizeof(uint16_t);
@@ -204,6 +300,11 @@ static void detection_task(void *arg)
         if (frames == 0) first_us = item.captured_us;
         ++frames;
         esp_camera_fb_return(item.fb);
+
+        if (++ae_frames >= (uint32_t)AE_CHECK_EVERY_N_FRAMES) {
+            ae_frames = 0;
+            auto_exposure_nudge();
+        }
 
         if (frames >= 30) {
             const int64_t elapsed_us = item.captured_us - first_us;
@@ -255,26 +356,22 @@ extern "C" void app_main(void)
     if (s->id.PID == GC0308_PID) {
         // Exposure is sensor lines. 480 and 300 washed a bright green object
         // out. 240 was the last usable step. 290 is that value plus 50.
-        // Gain stays 24. AEC and AGC stay off so the sensor does not hunt.
-        const int exposure = 290;
-        const int gain = 24;
+        // Gain stays 24. Built-in AEC/AGC stay off; a small software loop
+        // nudges exposure from scene brightness instead of letting the
+        // sensor hunt freely.
         s->set_exposure_ctrl(s, 0);
         s->set_gain_ctrl(s, 0);
-        s->set_aec_value(s, exposure);
-        s->set_agc_gain(s, gain);
+        s->set_agc_gain(s, AE_GAIN);
         // Let AWB correct the warm indoor lighting; fixed daylight gains
         // caused a strong yellow cast and shifted green objects toward olive.
         s->set_wb_mode(s, 0); // automatic white balance
         s->set_saturation(s, 0);
         s->set_contrast(s, 0);
-        // Reassert the raw sensor exposure registers last. This makes the
-        // intended line count explicit even if a camera ISP control touched
-        // the exposure block while applying the other image settings.
-        s->set_reg(s, 0xfe, 0xff, 0x00);
-        s->set_reg(s, 0x03, 0xff, (exposure >> 8) & 0x0f);
-        s->set_reg(s, 0x04, 0xff, exposure & 0xff);
-        ESP_LOGI("CAM", "GC0308 manual exp=%u gain=%u AEC/AGC=%u/%u regs 22=%02x d0=%02x d2=%02x 03=%02x 04=%02x 50=%02x",
+        apply_gc0308_exposure(s, EXPOSURE_DEFAULT);
+        g_auto_exposure = true;
+        ESP_LOGI("CAM", "GC0308 manual exp=%u gain=%u AEC/AGC=%u/%u auto-nudge %d..%d step %d; regs 22=%02x d0=%02x d2=%02x 03=%02x 04=%02x 50=%02x",
                  s->status.aec_value, s->status.agc_gain, s->status.aec, s->status.agc,
+                 EXPOSURE_MIN, EXPOSURE_MAX, EXPOSURE_STEP,
                  s->get_reg(s, 0x22, 0xff), s->get_reg(s, 0xd0, 0xff),
                  s->get_reg(s, 0xd2, 0xff), s->get_reg(s, 0x03, 0xff),
                  s->get_reg(s, 0x04, 0xff), s->get_reg(s, 0x50, 0xff));

@@ -23,11 +23,14 @@ struct Detection {
     uint8_t mean_value;
 };
 #define CUSTOM_MAX_GREEN_COMPONENTS 8
+#define CUSTOM_MAX_LASER_COMPONENTS 8
 struct Result {
     Detection green;
     Detection greens[CUSTOM_MAX_GREEN_COMPONENTS];
     uint8_t green_count;
     Detection laser;
+    Detection lasers[CUSTOM_MAX_LASER_COMPONENTS];
+    uint8_t laser_count;
     int16_t error_x; // green center minus image center; zero if not found
     int16_t error_y;
     float height_cm; // NAN when laser geometry is invalid/not found
@@ -51,9 +54,12 @@ static inline Config defaultConfig() {
     // Dim green keeps a saturation floor of 70 so gray background stays out.
     // Bright green may be paler: a laser highlight on the object drops
     // saturation without leaving the green hue. That case is handled below.
-    // baseline_mm: laser is 90 mm from the lens.
+    // baseline_mm: mechanical laser-to-lens offset is ~90 mm, but a true
+    // 300 mm hover read a steady 269 mm with B=90 (ratio 269/300). Effective
+    // baseline is therefore 90 * 300/269 ≈ 100.4 mm — mounts, principal
+    // point, and subsample scale fold into that one factor.
     // laser_angle_deg: 5.14 degrees from straight down, tilted inward.
-    // A centered dot is B / tan(5.14 deg) = 1000.5 mm.
+    // A centered dot is B / tan(5.14 deg) ≈ 1116 mm with the calibrated B.
     // In the live image that inward axis runs vertically: closer moves the
     // dot down. The horizontal coordinate barely moves.
     // focal_length_mm: 1.40 mm. The KLT-VM01-GC0308 V1.2 sheet prints both
@@ -63,7 +69,11 @@ static inline Config defaultConfig() {
     // 1 m and close to the ground. The printed field angle is the image
     // scale, so f = (320 * 0.0034) / tan(75.6/2) = 1.40 mm.
     // pixel_size_mm: 0.0034 mm, from the GalaxyCore GC0308 datasheet.
-    Config c = {800, 20, 28, 90, 70, 35, 100, 220, 1500, 90.0f, 5.14f, 1.40f, 0.0034f};
+    // Laser: keep S max high enough that a pink halo (S>=45) can still sit
+    // inside the white component for chromatic support. V min is strict so
+    // wood speculars drop out once gain is modest.
+    // max_laser_area is for a 320x240 reference frame; init scales it down.
+    Config c = {800, 20, 28, 90, 70, 35, 80, 235, 150, 100.4f, 5.14f, 1.40f, 0.0034f};
     return c;
 }
 
@@ -117,16 +127,23 @@ static inline bool greenFromHSV(const HSV &x, const Config &c) {
 static inline bool greenPixel(uint16_t p, const Config &c) {
     return greenFromHSV(rgb565ToHSV(p), c);
 }
+static inline bool laserRedCore(const HSV &x) {
+    // Saturated red/magenta body of the pointer. At low exposure this stays
+    // red instead of washing to white — must be in the mask or the box locks
+    // onto pale fringe noise beside the real spot.
+    return (x.h <= 10 || x.h >= 150) && x.s >= 50 && x.v >= 190;
+}
+
 static inline bool laserPixel(uint16_t p, const Config &c) {
     const HSV x = rgb565ToHSV(p);
-    // Track the laser's compact white hot spot. Low exposure should suppress
-    // the broader table reflections that previously passed this threshold.
-    return x.s <= c.laser_s_max && x.v >= c.laser_v_min;
+    if (x.v >= c.laser_v_min && x.s <= c.laser_s_max) return true;
+    return laserRedCore(x);
 }
 
 static inline bool laserChromaticSupport(uint16_t p) {
     const HSV x = rgb565ToHSV(p);
-    return (x.h <= 10 || x.h >= 150) && x.s >= 45 && x.v >= 170;
+    return laserRedCore(x) ||
+           ((x.h <= 10 || x.h >= 150) && x.s >= 45 && x.v >= 170);
 }
 
 enum : uint8_t { COLOR_GREEN = 1u, COLOR_LASER = 2u, COLOR_LASER_CHROMA = 4u };
@@ -140,8 +157,7 @@ static inline void buildColorLut(uint8_t *lut, const Config &c) {
         uint8_t flags = 0;
         if (greenFromHSV(x, c)) flags |= COLOR_GREEN;
         if (laserPixel((uint16_t)p, c)) flags |= COLOR_LASER;
-        if ((x.h <= 10 || x.h >= 150) && x.s >= 45 && x.v >= 170)
-            flags |= COLOR_LASER_CHROMA;
+        if (laserChromaticSupport((uint16_t)p)) flags |= COLOR_LASER_CHROMA;
         lut[p] = flags;
     }
 }
@@ -263,11 +279,19 @@ static inline Detection bestComponent(const uint16_t *pixels, int width, int hei
         int minx = width, miny = height, maxx = -1, maxy = -1;
         uint64_t sum_v = 0;
         uint32_t laser_support = 0;
+        uint8_t peak_v = 0;
+        int peak_x = 0, peak_y = 0;
         while (head < tail) {
             const uint32_t idx = ws.queue[head++];
             const int x = (int)(idx % (uint32_t)width);
             const int y = (int)(idx / (uint32_t)width);
-            sum_v += rgb565Value(pixels[idx]);
+            const uint8_t vv = rgb565Value(pixels[idx]);
+            sum_v += vv;
+            if (laser_mode && vv >= peak_v) {
+                peak_v = vv;
+                peak_x = x;
+                peak_y = y;
+            }
             if (laser_mode && support_lut &&
                 (support_lut[pixels[idx]] & COLOR_LASER_CHROMA) != 0) ++laser_support;
             if (x < minx) minx = x;
@@ -297,20 +321,35 @@ static inline Detection bestComponent(const uint16_t *pixels, int width, int hei
             if (area < cfg.min_green_area || bw < cfg.min_green_side || bh < cfg.min_green_side) continue;
         } else {
             const float aspect = (float)(bw > bh ? bw : bh) / (float)(bw < bh ? bw : bh);
-            // Per-pixel rules above already gate white and red intensity. A
-            // lower component mean allows a bright red halo around a white core.
-            if (area > cfg.max_laser_area || aspect > 2.5f || (sum_v / area) < 175u ||
-                (support_lut && (laser_support < 2u || laser_support * 100u < area * 2u))) continue;
+            const uint32_t mean_u = (uint32_t)(sum_v / area);
+            // Collect small pieces first; mergeLaserFragments raises the bar.
+            if (area < 2u || area > cfg.max_laser_area || aspect > 3.5f) continue;
+            const uint32_t min_mean = area <= 8u ? 185u : 200u;
+            if (mean_u < min_mean) continue;
+            if (peak_v < 210u) continue;
+            if (support_lut) {
+                const bool tiny_hot_core = area <= 8u && mean_u >= 230u;
+                if (!tiny_hot_core) {
+                    const uint32_t min_chroma = area <= 6u ? 1u : 2u;
+                    if (laser_support < min_chroma ||
+                        laser_support * 100u < area * 2u) continue;
+                }
+            }
         }
         const float mean_v = (float)sum_v / (float)area;
+        // Prefer hotter peaks; nearby fringe is merged into the box later.
         const float score = laser_mode
-            ? mean_v * sqrtf((float)area) / (1.0f + 0.25f * (float)abs(bw - bh))
+            ? (float)peak_v * (float)peak_v *
+                  (1.0f + 0.15f * (float)laser_support) /
+                  (1.0f + 0.08f * (float)area + 0.25f * (float)abs(bw - bh))
             : (float)area;
         Detection candidate = {true,
             {(int16_t)minx, (int16_t)miny, (int16_t)bw, (int16_t)bh},
-            {(int16_t)(minx + (bw - 1) / 2), (int16_t)(miny + (bh - 1) / 2)},
-            area, (uint8_t)(mean_v + 0.5f)};
-        if (!laser_mode && components && component_count && component_capacity) {
+            laser_mode ? Point{(int16_t)peak_x, (int16_t)peak_y}
+                       : Point{(int16_t)(minx + (bw - 1) / 2),
+                               (int16_t)(miny + (bh - 1) / 2)},
+            area, (uint8_t)(laser_mode ? peak_v : (mean_v + 0.5f))};
+        if (components && component_count && component_capacity) {
             uint8_t pos = 0;
             while (pos < *component_count && components[pos].area >= area) ++pos;
             if (pos < component_capacity) {
@@ -365,6 +404,67 @@ static inline Detection uniteGreen(const Detection &a, const Detection &b) {
     return u;
 }
 
+// Nearby fringe / red-core pieces of one laser become one box so the tracker
+// does not jump between them frame to frame.
+static inline bool laserFragmentsTouch(const Detection &a, const Detection &b) {
+    const int ax2 = a.box.x + a.box.width;
+    const int ay2 = a.box.y + a.box.height;
+    const int bx2 = b.box.x + b.box.width;
+    const int by2 = b.box.y + b.box.height;
+    const int gap_x = ax2 <= b.box.x ? b.box.x - ax2 : (bx2 <= a.box.x ? a.box.x - bx2 : 0);
+    const int gap_y = ay2 <= b.box.y ? b.box.y - ay2 : (by2 <= a.box.y ? a.box.y - by2 : 0);
+    constexpr int kLink = 12; // sample pixels; absorb fringe around the core
+    return gap_x <= kLink && gap_y <= kLink;
+}
+
+static inline Detection uniteLaser(const Detection &a, const Detection &b) {
+    const Detection box = uniteGreen(a, b);
+    // Keep the hotter peak as the lock point; expand the rectangle only.
+    const Detection &hot = a.mean_value >= b.mean_value ? a : b;
+    Detection u = box;
+    u.center = hot.center;
+    u.mean_value = hot.mean_value;
+    return u;
+}
+
+static inline void mergeLaserFragments(Result &r) {
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        for (uint8_t i = 0; i < r.laser_count && !merged; ++i) {
+            for (uint8_t j = i + 1; j < r.laser_count; ++j) {
+                if (!laserFragmentsTouch(r.lasers[i], r.lasers[j])) continue;
+                r.lasers[i] = uniteLaser(r.lasers[i], r.lasers[j]);
+                for (uint8_t k = j + 1; k < r.laser_count; ++k) r.lasers[k - 1] = r.lasers[k];
+                --r.laser_count;
+                merged = true;
+                break;
+            }
+        }
+    }
+    // Drop tiny leftovers after merge; keep a stable blob on the real spot.
+    constexpr uint32_t kMinLaserArea = 6;
+    uint8_t w = 0;
+    for (uint8_t i = 0; i < r.laser_count; ++i) {
+        if (r.lasers[i].area < kMinLaserArea) continue;
+        r.lasers[w++] = r.lasers[i];
+    }
+    r.laser_count = w;
+    if (!r.laser_count) {
+        r.laser = {};
+        return;
+    }
+    uint8_t best = 0;
+    for (uint8_t i = 1; i < r.laser_count; ++i) {
+        if (r.lasers[i].mean_value > r.lasers[best].mean_value ||
+            (r.lasers[i].mean_value == r.lasers[best].mean_value &&
+             r.lasers[i].area > r.lasers[best].area)) {
+            best = i;
+        }
+    }
+    r.laser = r.lasers[best];
+}
+
 static inline void mergeGreenFragments(Result &r) {
     bool merged = true;
     while (merged) {
@@ -391,16 +491,12 @@ static inline void mergeGreenFragments(Result &r) {
     r.green = r.greens[best];
 }
 
-// Camera looks straight down. The laser is 90 mm from the lens and tilted
-// 5.14 degrees inward. On this image the beam is along the vertical axis:
-// a measured 220 mm put the spot at (111, 113) on the 200x148 sample, which
-// is 12 px right of center and 40 px below it. The 12 px horizontal term
-// solves to about 520 mm. The downward term is the baseline shift.
-// Closer to the ground moves the dot down; farther moves it up.
+// Camera looks straight down. The laser is offset from the lens and tilted
+// 5.14 degrees inward. Closer to the ground moves the dot down; farther up.
 //   Z = B / (tan(5.14 deg) + y_down * k * p / f)
-// One sample pixel is 3 GC0308 pixels: the Espressif driver CIF path keeps
-// a 600x444 window (2/3 subsample, register 0x54 = 0x33), then detection
-// keeps every second pixel. f is 1.40 mm from the module's 75.6 deg field.
+// B is the calibrated effective baseline (100.4 mm), not the raw 90 mm
+// mechanical spacing — see defaultConfig(). One sample pixel is 3 GC0308
+// pixels: CIF 2/3 subsample then detection step 2. f is 1.40 mm.
 static inline float laserDistanceMm(float spot_y, int height, const Config &cfg) {
     if (height <= 0 || cfg.focal_length_mm <= 0.0f) return NAN;
     constexpr float kSensorPixelsPerSample = 3.0f;
@@ -424,6 +520,24 @@ static inline Result detect(const uint16_t *rgb565, int width, int height,
     mergeGreenFragments(r);
     r.laser = bestComponent(rgb565, width, height, cfg, workspace,
                             [](uint16_t p, const Config &c){ return laserPixel(p, c); }, true);
+    // Slow path has no LUT, so re-check the pink/magenta halo on the box.
+    if (r.laser.found) {
+        uint32_t chroma = 0;
+        const int x0 = r.laser.box.x, y0 = r.laser.box.y;
+        const int x1 = x0 + r.laser.box.width, y1 = y0 + r.laser.box.height;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                if (laserChromaticSupport(rgb565[(size_t)y * (size_t)width + (size_t)x])) ++chroma;
+            }
+        }
+        const bool tiny_hot_core =
+            r.laser.area <= 8u && r.laser.mean_value >= 230u;
+        if (!tiny_hot_core) {
+            const uint32_t min_chroma = r.laser.area <= 6u ? 1u : 2u;
+            if (chroma < min_chroma || chroma * 100u < r.laser.area * 2u)
+                r.laser = {};
+        }
+    }
     r.error_x = r.green.found ? (int16_t)(r.green.center.x - width / 2) : 0;
     r.error_y = r.green.found ? (int16_t)(r.green.center.y - height / 2) : 0;
     r.height_cm = NAN;
@@ -443,10 +557,13 @@ static inline Result detectFast(const uint16_t *rgb565, int width, int height,
             return color_lut && (color_lut[p] & COLOR_GREEN);
         }, false, nullptr, r.greens, &r.green_count, CUSTOM_MAX_GREEN_COMPONENTS);
     mergeGreenFragments(r);
+    // Collect laser pieces, merge nearby fringe into one box, then pick the
+    // hottest merged blob so the square stays put instead of hopping.
     r.laser = bestComponent(rgb565, width, height, cfg, workspace,
         [color_lut](uint16_t p, const Config &) {
             return color_lut && (color_lut[p] & COLOR_LASER);
-        }, true, nullptr);
+        }, true, color_lut, r.lasers, &r.laser_count, CUSTOM_MAX_LASER_COMPONENTS);
+    mergeLaserFragments(r);
     r.error_x = r.green.found ? (int16_t)(r.green.center.x - width / 2) : 0;
     r.error_y = r.green.found ? (int16_t)(r.green.center.y - height / 2) : 0;
     r.height_cm = NAN;

@@ -39,7 +39,13 @@ constexpr size_t PREVIEW_BYTES = STREAM_WIDTH * STREAM_HEIGHT * sizeof(uint16_t)
 constexpr int JPEG_QUALITY = 85;
 constexpr size_t MAX_JPEG_BYTES = 48 * 1024;
 constexpr size_t MASK_BYTES = (STREAM_WIDTH * STREAM_HEIGHT + 7) / 8;
-constexpr size_t PACKET_BYTES = HEADER_BYTES + MAX_JPEG_BYTES + MASK_BYTES * 2 + 2;
+// Trailer: height_mm (2) + exposure (2) + bright_v (2) + dark_v (2) + hot (2).
+constexpr size_t TRAILER_BYTES = 10;
+constexpr size_t PACKET_BYTES = HEADER_BYTES + MAX_JPEG_BYTES + MASK_BYTES * 2 + TRAILER_BYTES;
+
+extern "C" int greenlaser_current_exposure(void);
+extern "C" void greenlaser_ae_telemetry(uint8_t *bright_v, uint8_t *dark_v,
+                                        uint16_t *hot_permille);
 
 SemaphoreHandle_t frame_mutex;
 SemaphoreHandle_t frame_ready;
@@ -142,13 +148,13 @@ const greenCtx=greenCanvas.getContext('2d',{alpha:false}),laserCtx=laserCanvas.g
 let last=performance.now(),shown=0,fpsText='— display FPS',greenImg=null,laserImg=null;
 function u16(v,o){return v.getUint16(o,true)}
 function dot(x,y,color){ctx.fillStyle=color;ctx.fillRect(x,y,2,2);}
-function rect(v,o,color,label,dotColor){const x=u16(v,o),y=u16(v,o+2),w=u16(v,o+4),h=u16(v,o+6);if(!(w&&h))return;ctx.strokeStyle=color;ctx.lineWidth=2;ctx.strokeRect(x+.5,y+.5,w,h);ctx.fillStyle=color;ctx.font='9px monospace';ctx.fillText(label,x+2,Math.max(9,y-2));dot(x+((w-1)>>1),y+((h-1)>>1),dotColor);}
+function rect(v,o,color,label,dotColor,cx,cy){const x=u16(v,o),y=u16(v,o+2),w=u16(v,o+4),h=u16(v,o+6);if(!(w&&h))return;ctx.strokeStyle=color;ctx.lineWidth=2;ctx.strokeRect(x+.5,y+.5,w,h);ctx.fillStyle=color;ctx.font='9px monospace';ctx.fillText(label,x+2,Math.max(9,y-2));const dx=(cx==null)?x+((w-1)>>1):cx,dy=(cy==null)?y+((h-1)>>1):cy;dot(dx,dy,dotColor);}
 function drawMask(el,ictx,img,bytes,w,h,r,g,b){if(el.width!==w||el.height!==h){el.width=w;el.height=h;img=null;}if(!img)img=ictx.createImageData(w,h);const d=img.data,n=w*h;for(let i=0;i<n;i++){const on=(bytes[i>>3]>>(i&7))&1,o=i*4;d[o]=on?r:0;d[o+1]=on?g:0;d[o+2]=on?b:0;d[o+3]=255;}ictx.putImageData(img,0,0);return img;}
 function showStats(lines){stats.replaceChildren(...lines.map(t=>{const d=document.createElement('div');d.textContent=t;return d;}));}
 function centerLines(v,greenCount,flags){const lines=['\u00a0'];if(!greenCount)lines.push('Green: (—, —)');else{for(let i=0;i<greenCount;i++){const o=38+i*8,bw=u16(v,o+4),bh=u16(v,o+6);if(!(bw&&bh))continue;const name=greenCount>1?'Green '+(i+1):'Green';lines.push(name+': ('+(u16(v,o)+((bw-1)>>1))+', '+(u16(v,o+2)+((bh-1)>>1))+')');}}lines.push((flags&2)?'Laser: ('+u16(v,22)+', '+u16(v,24)+')':'Laser: (—, —)');return lines;}
 ctx.imageSmoothingEnabled=true;
 showStats(['Connecting to ESP32…']);
-async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff');const maskBytes=(w*h+7)>>3,maskAt=102+jpegLen;if(a.byteLength>=maskAt+maskBytes*2){const bytes=new Uint8Array(a);greenImg=drawMask(greenCanvas,greenCtx,greenImg,bytes.subarray(maskAt,maskAt+maskBytes),w,h,0,255,85);laserImg=drawMask(laserCanvas,laserCtx,laserImg,bytes.subarray(maskAt+maskBytes,maskAt+maskBytes*2),w,h,255,49,85);}shown++;const now=performance.now();if(now-last>1000){fpsText=(1000*shown/(now-last)).toFixed(1)+' display FPS';last=now;shown=0;}const heightAt=maskAt+maskBytes*2;const heightMm=a.byteLength>=heightAt+2?u16(v,heightAt):0;showStats([fpsText,greenCount+' green detected',(flags&2)?'laser found':'laser not found',...centerLines(v,greenCount,flags),heightMm?'Height: '+heightMm+' mm':'Height: —']);}catch(e){showStats([e.message]);await new Promise(r=>setTimeout(r,400));}}}
+async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff',u16(v,22),u16(v,24));const maskBytes=(w*h+7)>>3,maskAt=102+jpegLen;if(a.byteLength>=maskAt+maskBytes*2){const bytes=new Uint8Array(a);greenImg=drawMask(greenCanvas,greenCtx,greenImg,bytes.subarray(maskAt,maskAt+maskBytes),w,h,0,255,85);laserImg=drawMask(laserCanvas,laserCtx,laserImg,bytes.subarray(maskAt+maskBytes,maskAt+maskBytes*2),w,h,255,49,85);}shown++;const now=performance.now();if(now-last>1000){fpsText=(1000*shown/(now-last)).toFixed(1)+' display FPS';last=now;shown=0;}const heightAt=maskAt+maskBytes*2;const heightMm=a.byteLength>=heightAt+2?u16(v,heightAt):0;const aeAt=heightAt+2;const hasAe=a.byteLength>=aeAt+8;const exp=hasAe?u16(v,aeAt):0;const brightV=hasAe?u16(v,aeAt+2):0;const darkV=hasAe?u16(v,aeAt+4):0;const hot=hasAe?u16(v,aeAt+6):0;showStats([fpsText,greenCount+' green detected',(flags&2)?'laser found':'laser not found',...centerLines(v,greenCount,flags),heightMm?'Height: '+heightMm+' mm':'Height: —',hasAe?'Exp: '+exp+'  bright/dark: '+brightV+'/'+darkV+'  hot: '+hot+'/1000':'Exp: —']);}catch(e){showStats([e.message]);await new Promise(r=>setTimeout(r,400));}}}
 setTimeout(loop,400);
 
 const motors=[1000,1000,1000,1000];
@@ -302,9 +308,8 @@ size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
         }
     }
     if (summary->laser_found && summary->laser_width > 0 && summary->laser_height > 0) {
-        paint_center_dot(rgb565,
-                         summary->laser_left + (summary->laser_width - 1) / 2,
-                         summary->laser_top + (summary->laser_height - 1) / 2, 0x07FF);
+        // laser_x/y is the peak-bright core, not the box midpoint.
+        paint_center_dot(rgb565, summary->laser_x, summary->laser_y, 0x07FF);
     }
     // The sample is native little-endian RGB565 after the detector's byte swap.
     // 4:2:0 keeps full luma detail and drops enough chroma for the radio.
@@ -322,8 +327,16 @@ size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
         const float mm = summary->laser_height_cm * 10.0f;
         if (mm < 65535.0f) height_mm = (uint16_t)(mm + 0.5f);
     }
-    put_u16(dst, HEADER_BYTES + jpg.len + MASK_BYTES * 2, height_mm);
-    return HEADER_BYTES + jpg.len + MASK_BYTES * 2 + 2;
+    const size_t trailer = HEADER_BYTES + jpg.len + MASK_BYTES * 2;
+    put_u16(dst, trailer, height_mm);
+    uint8_t bright_v = 0, dark_v = 0;
+    uint16_t hot_permille = 0;
+    greenlaser_ae_telemetry(&bright_v, &dark_v, &hot_permille);
+    put_u16(dst, trailer + 2, (uint16_t)greenlaser_current_exposure());
+    put_u16(dst, trailer + 4, bright_v);
+    put_u16(dst, trailer + 6, dark_v);
+    put_u16(dst, trailer + 8, hot_permille);
+    return trailer + TRAILER_BYTES;
 }
 
 esp_err_t send_text(httpd_req_t *req, const char *type, const char *body)
@@ -858,7 +871,7 @@ void jpeg_preview_task(void *)
             memcpy(published_packet, staging_packet, packet_bytes);
             published_bytes = packet_bytes;
             frame_available = true;
-            last_jpeg_bytes = packet_bytes - HEADER_BYTES - MASK_BYTES * 2 - 2;
+            last_jpeg_bytes = packet_bytes - HEADER_BYTES - MASK_BYTES * 2 - TRAILER_BYTES;
             xSemaphoreGive(frame_mutex);
             if (frame_ready) xSemaphoreGive(frame_ready);
         }

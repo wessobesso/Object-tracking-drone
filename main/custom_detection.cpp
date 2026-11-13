@@ -25,6 +25,11 @@ custom_cv::Config config = custom_cv::defaultConfig();
 uint32_t frame_number = 0;
 camera_center_point_t green_center = {};
 camera_center_point_t laser_center = {};
+// Keep the last good laser for a few frames while shake drops the mask to a
+// couple of deformed pixels that fail the hard filters intermittently.
+constexpr uint8_t LASER_HOLD_FRAMES = 8;
+custom_cv::Detection laser_hold = {};
+uint8_t laser_hold_left = 0;
 }
 
 extern "C" bool custom_detection_init(int width, int height)
@@ -103,8 +108,23 @@ extern "C" void custom_detection_process(const uint16_t *pixels, int width, int 
         }
     }
 
-    const custom_cv::Result result = custom_cv::detectFast(
+    custom_cv::Result result = custom_cv::detectFast(
         sampled_frame, sample_width, sample_height, workspace, color_lut, config);
+
+    if (result.laser.found) {
+        laser_hold = result.laser;
+        laser_hold_left = LASER_HOLD_FRAMES;
+    } else if (laser_hold_left > 0 && laser_hold.found) {
+        --laser_hold_left;
+        result.laser = laser_hold;
+        const float mm = custom_cv::laserDistanceMm(
+            (float)result.laser.center.y, sample_height, config);
+        result.height_cm = (isfinite(mm)) ? mm / 10.0f : NAN;
+    } else {
+        laser_hold = {};
+        laser_hold_left = 0;
+    }
+
     if (summary) {
         summary->width = static_cast<uint16_t>(sample_width);
         summary->height = static_cast<uint16_t>(sample_height);
@@ -172,6 +192,52 @@ extern "C" void custom_detection_get_centers(camera_center_point_t *green,
 {
     if (green) *green = green_center;
     if (laser) *laser = laser_center;
+}
+
+extern "C" void custom_detection_scene_stats(camera_scene_stats_t *stats)
+{
+    if (!stats) return;
+    *stats = {};
+    if (!sampled_frame || !color_lut || pixel_count == 0 ||
+        sample_width <= 0 || sample_height <= 0) return;
+
+    // Four quadrants so uneven ground lighting (left/right or front/back)
+    // shows up as bright_v vs dark_v instead of one washed-out average.
+    const int mid_x = sample_width / 2;
+    const int mid_y = sample_height / 2;
+    uint64_t sum_v = 0;
+    uint64_t q_sum[4] = {};
+    uint32_t q_count[4] = {};
+    uint32_t hot = 0;
+
+    for (int y = 0; y < sample_height; ++y) {
+        const uint16_t *row = sampled_frame + static_cast<size_t>(y) * sample_width;
+        const int q_row = (y < mid_y) ? 0 : 2;
+        for (int x = 0; x < sample_width; ++x) {
+            const uint16_t p = row[x];
+            const uint8_t v = custom_cv::rgb565Value(p);
+            sum_v += v;
+            if (color_lut[p] & custom_cv::COLOR_LASER) ++hot;
+            const int q = q_row + (x < mid_x ? 0 : 1);
+            q_sum[q] += v;
+            ++q_count[q];
+        }
+    }
+
+    stats->mean_v = static_cast<uint8_t>(sum_v / pixel_count);
+    stats->hot_permille = static_cast<uint16_t>(
+        (hot * 1000ull) / pixel_count);
+
+    uint8_t bright = 0;
+    uint8_t dark = 255;
+    for (int i = 0; i < 4; ++i) {
+        if (!q_count[i]) continue;
+        const uint8_t m = static_cast<uint8_t>(q_sum[i] / q_count[i]);
+        if (m > bright) bright = m;
+        if (m < dark) dark = m;
+    }
+    stats->bright_v = bright;
+    stats->dark_v = dark;
 }
 
 extern "C" void custom_detection_write_masks(const uint16_t *pixels, int pixel_count,
