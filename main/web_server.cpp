@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 #include "esp_cache.h"
 #include "esp_event.h"
@@ -21,6 +22,7 @@
 #include "img_converters.h"
 #include "lwip/sockets.h"
 #include "nvs_flash.h"
+#include "tone_lut.h"
 
 namespace {
 constexpr char TAG[] = "WebCam";
@@ -39,27 +41,71 @@ constexpr size_t PREVIEW_BYTES = STREAM_WIDTH * STREAM_HEIGHT * sizeof(uint16_t)
 constexpr int JPEG_QUALITY = 85;
 constexpr size_t MAX_JPEG_BYTES = 48 * 1024;
 constexpr size_t MASK_BYTES = (STREAM_WIDTH * STREAM_HEIGHT + 7) / 8;
-// Trailer: height_mm (2) + exposure (2) + bright_v (2) + dark_v (2) + hot (2).
-constexpr size_t TRAILER_BYTES = 10;
+// Trailer: height_mm (2) + exposure (2) + bright_v (2) + dark_v (2) + hot (2)
+// + laser_cands (1) + track_state (1) + track_flags (1) + preview_tone (1)
+// + dist_q4 (2) + sat_permille (2) + dark_p20 (1) + pad (1) + bloom (2).
+constexpr size_t TRAILER_BYTES = 22;
 constexpr size_t PACKET_BYTES = HEADER_BYTES + MAX_JPEG_BYTES + MASK_BYTES * 2 + TRAILER_BYTES;
 
 extern "C" int greenlaser_current_exposure(void);
 extern "C" void greenlaser_ae_telemetry(uint8_t *bright_v, uint8_t *dark_v,
                                         uint16_t *hot_permille);
+extern "C" void greenlaser_ae_telemetry_ex(uint8_t *bright_v, uint8_t *dark_v,
+                                           uint8_t *dark_p20, uint16_t *hot_permille,
+                                           uint16_t *sat_permille, uint16_t *bloom,
+                                           uint8_t *preview_tone);
+
+// Preview-only tone curve (built once). Detection buffers are never touched.
+uint8_t g_preview_tone_lut[256];
+bool g_preview_tone_lut_ready = false;
+
+void ensure_preview_tone_lut(void)
+{
+    if (g_preview_tone_lut_ready) return;
+    tone_lut_build(g_preview_tone_lut, (uint8_t)PREVIEW_TONE_KNEE,
+                   (uint8_t)PREVIEW_TONE_STRENGTH);
+    g_preview_tone_lut_ready = true;
+}
 
 SemaphoreHandle_t frame_mutex;
-SemaphoreHandle_t frame_ready;
-uint8_t *staging_packet;
+// Per-server frame-ready binaries so :80 and :81 /frame never steal each
+// other's wakeups. Binary (not counting) keeps latest-frame semantics.
+SemaphoreHandle_t frame_ready_80;
+SemaphoreHandle_t frame_ready_81;
+uint8_t *packet_bufs[2];
 uint8_t *published_packet;
-uint8_t *transmit_packet;
-uint16_t *preview_pixels;
-camera_detection_summary_t preview_summary;
+// Per-server TX staging + 4 KB bounce buffer. :80 and :81 /frame handlers
+// each own one so concurrent chunked sends cannot clobber each other.
+struct FrameTxCtx {
+    uint8_t *packet;
+    uint8_t scratch[4096];
+    SemaphoreHandle_t ready;
+};
+FrameTxCtx frame_tx_ctx[2];
+size_t published_bytes;
+int packet_build_idx;
+// Double-buffered preview owned by the web server. Detection copies into the
+// free slot; JPEG reads the other. Masks are precomputed on core 1.
+struct PreviewSlot {
+    uint16_t *pixels;
+    uint8_t *green_mask;
+    uint8_t *laser_mask;
+    camera_detection_summary_t summary;
+};
+PreviewSlot preview_slots[2];
+volatile int preview_ready_slot;
 TaskHandle_t jpeg_task_handle;
 volatile uint32_t encode_busy;
 volatile int64_t last_view_us;
-size_t published_bytes;
 bool frame_available;
 httpd_handle_t server;
+httpd_handle_t video_server;
+bool video_server_ok;
+volatile uint32_t diag_publish_ok;
+volatile uint32_t diag_publish_busy;
+volatile uint32_t diag_publish_noview;
+volatile uint32_t diag_jpeg_ok;
+volatile uint32_t diag_http_ok;
 
 void wifi_event_log(void *, esp_event_base_t base, int32_t id, void *data)
 {
@@ -151,10 +197,13 @@ function dot(x,y,color){ctx.fillStyle=color;ctx.fillRect(x,y,2,2);}
 function rect(v,o,color,label,dotColor,cx,cy){const x=u16(v,o),y=u16(v,o+2),w=u16(v,o+4),h=u16(v,o+6);if(!(w&&h))return;ctx.strokeStyle=color;ctx.lineWidth=2;ctx.strokeRect(x+.5,y+.5,w,h);ctx.fillStyle=color;ctx.font='9px monospace';ctx.fillText(label,x+2,Math.max(9,y-2));const dx=(cx==null)?x+((w-1)>>1):cx,dy=(cy==null)?y+((h-1)>>1):cy;dot(dx,dy,dotColor);}
 function drawMask(el,ictx,img,bytes,w,h,r,g,b){if(el.width!==w||el.height!==h){el.width=w;el.height=h;img=null;}if(!img)img=ictx.createImageData(w,h);const d=img.data,n=w*h;for(let i=0;i<n;i++){const on=(bytes[i>>3]>>(i&7))&1,o=i*4;d[o]=on?r:0;d[o+1]=on?g:0;d[o+2]=on?b:0;d[o+3]=255;}ictx.putImageData(img,0,0);return img;}
 function showStats(lines){stats.replaceChildren(...lines.map(t=>{const d=document.createElement('div');d.textContent=t;return d;}));}
+function trackLabel(state,flags){const names=['lost','confirming','tracking','holding','reacquiring'];const n=names[state]||'lost';const bits=[];if(flags&1)bits.push('tentative');if(flags&2)bits.push('confirmed');if(flags&4)bits.push('hold');if(flags&8)bits.push('reacq');return bits.length?n+' ('+bits.join(',')+')':n;}
 function centerLines(v,greenCount,flags){const lines=['\u00a0'];if(!greenCount)lines.push('Green: (—, —)');else{for(let i=0;i<greenCount;i++){const o=38+i*8,bw=u16(v,o+4),bh=u16(v,o+6);if(!(bw&&bh))continue;const name=greenCount>1?'Green '+(i+1):'Green';lines.push(name+': ('+(u16(v,o)+((bw-1)>>1))+', '+(u16(v,o+2)+((bh-1)>>1))+')');}}lines.push((flags&2)?'Laser: ('+u16(v,22)+', '+u16(v,24)+')':'Laser: (—, —)');return lines;}
 ctx.imageSmoothingEnabled=true;
 showStats(['Connecting to ESP32…']);
-async function loop(){while(true){try{const r=await fetch('/frame?'+Date.now(),{cache:'no-store'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff',u16(v,22),u16(v,24));const maskBytes=(w*h+7)>>3,maskAt=102+jpegLen;if(a.byteLength>=maskAt+maskBytes*2){const bytes=new Uint8Array(a);greenImg=drawMask(greenCanvas,greenCtx,greenImg,bytes.subarray(maskAt,maskAt+maskBytes),w,h,0,255,85);laserImg=drawMask(laserCanvas,laserCtx,laserImg,bytes.subarray(maskAt+maskBytes,maskAt+maskBytes*2),w,h,255,49,85);}shown++;const now=performance.now();if(now-last>1000){fpsText=(1000*shown/(now-last)).toFixed(1)+' display FPS';last=now;shown=0;}const heightAt=maskAt+maskBytes*2;const heightMm=a.byteLength>=heightAt+2?u16(v,heightAt):0;const aeAt=heightAt+2;const hasAe=a.byteLength>=aeAt+8;const exp=hasAe?u16(v,aeAt):0;const brightV=hasAe?u16(v,aeAt+2):0;const darkV=hasAe?u16(v,aeAt+4):0;const hot=hasAe?u16(v,aeAt+6):0;showStats([fpsText,greenCount+' green detected',(flags&2)?'laser found':'laser not found',...centerLines(v,greenCount,flags),heightMm?'Height: '+heightMm+' mm':'Height: —',hasAe?'Exp: '+exp+'  bright/dark: '+brightV+'/'+darkV+'  hot: '+hot+'/1000':'Exp: —']);}catch(e){showStats([e.message]);await new Promise(r=>setTimeout(r,400));}}}
+const VIDEO={port:81,useAlt:false};
+function frameUrl(){const h=location.hostname||'192.168.4.1';return VIDEO.useAlt?(location.origin+'/frame?'+Date.now()):('http://'+h+':'+VIDEO.port+'/frame?'+Date.now());}
+async function loop(){while(true){try{const r=await fetch(frameUrl(),{cache:'no-store',mode:'cors'});if(!r.ok)throw Error('Waiting for camera');const a=await r.arrayBuffer(),v=new DataView(a);if(a.byteLength<102||String.fromCharCode(...new Uint8Array(a,0,4))!=='GLD1')throw Error('Bad frame');const w=u16(v,4),h=u16(v,6),flags=u16(v,8),jpegLen=u16(v,34),greenCount=u16(v,36);if(jpegLen<2||102+jpegLen>a.byteLength)throw Error('Bad frame');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}const bmp=await createImageBitmap(new Blob([a.slice(102,102+jpegLen)],{type:'image/jpeg'}));ctx.drawImage(bmp,0,0,w,h);bmp.close();for(let i=0;i<greenCount;i++)rect(v,38+i*8,'#00ff55','GREEN','#ff2bd6');if(flags&2)rect(v,26,'#ff3155','LASER','#39e7ff',u16(v,22),u16(v,24));const maskBytes=(w*h+7)>>3,maskAt=102+jpegLen;if(a.byteLength>=maskAt+maskBytes*2){const bytes=new Uint8Array(a);greenImg=drawMask(greenCanvas,greenCtx,greenImg,bytes.subarray(maskAt,maskAt+maskBytes),w,h,0,255,85);laserImg=drawMask(laserCanvas,laserCtx,laserImg,bytes.subarray(maskAt+maskBytes,maskAt+maskBytes*2),w,h,255,49,85);}shown++;const now=performance.now();if(now-last>1000){fpsText=(1000*shown/(now-last)).toFixed(1)+' display FPS';last=now;shown=0;}const heightAt=maskAt+maskBytes*2;const heightMm=a.byteLength>=heightAt+2?u16(v,heightAt):0;const aeAt=heightAt+2;const hasAe=a.byteLength>=aeAt+8;const exp=hasAe?u16(v,aeAt):0;const brightV=hasAe?u16(v,aeAt+2):0;const darkV=hasAe?u16(v,aeAt+4):0;const hot=hasAe?u16(v,aeAt+6):0;const hasTrack=a.byteLength>=aeAt+14;const cands=hasTrack?new Uint8Array(a)[aeAt+8]:0;const tState=hasTrack?new Uint8Array(a)[aeAt+9]:0;const tFlags=hasTrack?new Uint8Array(a)[aeAt+10]:0;const toneOn=hasTrack?new Uint8Array(a)[aeAt+11]:0;const distQ4=hasTrack?u16(v,aeAt+12):0;const distPx=(distQ4/16).toFixed(1);const hasAeEx=a.byteLength>=aeAt+20;const sat=hasAeEx?u16(v,aeAt+14):0;const p20=hasAeEx?new Uint8Array(a)[aeAt+16]:0;const bloom=hasAeEx?u16(v,aeAt+18):0;showStats([fpsText,greenCount+' green detected',(flags&2)?'laser found':'laser not found',...centerLines(v,greenCount,flags),heightMm?'Height: '+heightMm+' mm':'Height: —',hasAe?'Exp: '+exp+'  bright/dark: '+brightV+'/'+darkV+'  hot: '+hot+'/1000':'Exp: —',hasAeEx?'Sat: '+sat+'/1000  p20: '+p20+'  bloom: '+bloom+'  tone: '+(toneOn?'on':'off'):'Sat: —',hasTrack?'Track: '+trackLabel(tState,tFlags)+'  cands='+cands+'  d='+distPx+'px':'Track: —']);}catch(e){if(!VIDEO.useAlt){VIDEO.useAlt=true;showStats(['Video port 81 unavailable — using same-origin /frame']);continue;}showStats([e.message]);await new Promise(r=>setTimeout(r,400));}}}
 setTimeout(loop,400);
 
 const motors=[1000,1000,1000,1000];
@@ -258,8 +307,14 @@ void paint_center_dot(uint16_t *img, int cx, int cy, uint16_t color)
 }
 
 size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
-                    const camera_detection_summary_t *summary)
+                    const camera_detection_summary_t *summary,
+                    const uint8_t *green_mask, const uint8_t *laser_mask,
+                    int64_t *jpeg_us_out, int64_t *pack_us_out)
 {
+    if (jpeg_us_out) *jpeg_us_out = 0;
+    if (pack_us_out) *pack_us_out = 0;
+    if (!dst || !rgb565 || !summary || !green_mask || !laser_mask) return 0;
+    const int64_t t_pack0 = esp_timer_get_time();
     memcpy(dst, "GLD1", 4);
     put_u16(dst, 4, STREAM_WIDTH);
     put_u16(dst, 6, STREAM_HEIGHT);
@@ -291,10 +346,11 @@ size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
         put_u16(dst, offset + 4, (uint16_t)summary->green_boxes[i].width);
         put_u16(dst, offset + 6, (uint16_t)summary->green_boxes[i].height);
     }
-    // Masks are taken from the camera pixels, before the center dots are painted.
-    uint8_t *mask_tmp = dst + HEADER_BYTES + MAX_JPEG_BYTES;
-    custom_detection_write_masks(rgb565, (int)(STREAM_WIDTH * STREAM_HEIGHT),
-                                 mask_tmp, mask_tmp + MASK_BYTES);
+    // Masks were built on the detection task (incl. enclosed-highlight fill).
+    // Paint center dots only on the JPEG source copy after masks are staged.
+    uint8_t *mask_dst = dst + HEADER_BYTES + MAX_JPEG_BYTES;
+    memcpy(mask_dst, green_mask, MASK_BYTES);
+    memcpy(mask_dst + MASK_BYTES, laser_mask, MASK_BYTES);
     // Magenta on the green box, cyan on the laser box. RGB565 little-endian,
     // same layout the JPEG encoder reads.
     if (summary->green_found) {
@@ -308,20 +364,24 @@ size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
         }
     }
     if (summary->laser_found && summary->laser_width > 0 && summary->laser_height > 0) {
-        // laser_x/y is the peak-bright core, not the box midpoint.
+        // laser_x/y is the tracked intensity-weighted centroid (smoothed).
         paint_center_dot(rgb565, summary->laser_x, summary->laser_y, 0x07FF);
     }
     // The sample is native little-endian RGB565 after the detector's byte swap.
     // 4:2:0 keeps full luma detail and drops enough chroma for the radio.
+    const int64_t pack_before_jpeg_us = esp_timer_get_time() - t_pack0;
     jpgSetRgb565BE(false);
     jpgSetChroma(CHROMA_420);
     JpgDest jpg = {dst + HEADER_BYTES, MAX_JPEG_BYTES, 0, false};
+    const int64_t t_jpeg0 = esp_timer_get_time();
     const bool ok = fmt2jpg_cb((uint8_t *)rgb565, (size_t)width * STREAM_HEIGHT * sizeof(uint16_t),
                                STREAM_WIDTH, STREAM_HEIGHT, PIXFORMAT_RGB565, JPEG_QUALITY,
                                jpg_dest_write, &jpg);
+    const int64_t jpeg_us = esp_timer_get_time() - t_jpeg0;
     if (!ok || jpg.overflow || jpg.len < 2 || jpg.len > 0xffffu) return 0;
+    const int64_t t_pack1 = esp_timer_get_time();
     put_u16(dst, 34, (uint16_t)jpg.len);
-    memmove(dst + HEADER_BYTES + jpg.len, mask_tmp, MASK_BYTES * 2);
+    memmove(dst + HEADER_BYTES + jpg.len, mask_dst, MASK_BYTES * 2);
     uint16_t height_mm = 0;
     if (summary->laser_found && summary->laser_height_cm > 0.0f) {
         const float mm = summary->laser_height_cm * 10.0f;
@@ -329,13 +389,26 @@ size_t build_packet(uint8_t *dst, uint16_t *rgb565, int width,
     }
     const size_t trailer = HEADER_BYTES + jpg.len + MASK_BYTES * 2;
     put_u16(dst, trailer, height_mm);
-    uint8_t bright_v = 0, dark_v = 0;
-    uint16_t hot_permille = 0;
-    greenlaser_ae_telemetry(&bright_v, &dark_v, &hot_permille);
+    uint8_t bright_v = 0, dark_v = 0, dark_p20 = 0, preview_tone = 0;
+    uint16_t hot_permille = 0, sat_permille = 0, bloom = 0;
+    greenlaser_ae_telemetry_ex(&bright_v, &dark_v, &dark_p20, &hot_permille,
+                               &sat_permille, &bloom, &preview_tone);
     put_u16(dst, trailer + 2, (uint16_t)greenlaser_current_exposure());
     put_u16(dst, trailer + 4, bright_v);
     put_u16(dst, trailer + 6, dark_v);
     put_u16(dst, trailer + 8, hot_permille);
+    dst[trailer + 10] = summary->laser_candidate_count;
+    dst[trailer + 11] = summary->laser_track_state;
+    dst[trailer + 12] = summary->laser_track_flags;
+    dst[trailer + 13] = preview_tone;
+    put_u16(dst, trailer + 14, summary->laser_dist_prev_q4);
+    put_u16(dst, trailer + 16, sat_permille);
+    dst[trailer + 18] = dark_p20;
+    dst[trailer + 19] = 0;
+    put_u16(dst, trailer + 20, bloom);
+    const int64_t pack_us = pack_before_jpeg_us + (esp_timer_get_time() - t_pack1);
+    if (jpeg_us_out) *jpeg_us_out = jpeg_us;
+    if (pack_us_out) *pack_us_out = pack_us;
     return trailer + TRAILER_BYTES;
 }
 
@@ -383,17 +456,23 @@ esp_err_t no_content_handler(httpd_req_t *req)
     return httpd_resp_send(req, nullptr, 0);
 }
 
-esp_err_t send_in_chunks(httpd_req_t *req, const uint8_t *data, size_t len)
+esp_err_t send_in_chunks(httpd_req_t *req, const uint8_t *data, size_t len,
+                         uint8_t *scratch, size_t scratch_len)
 {
-    // Copied into internal RAM one segment at a time. A single 15 KB send
-    // from PSRAM is what made the radio drop the Mac on the first page load.
-    static uint8_t scratch[4096];
+    // Caller owns scratch for this request (per-server FrameTxCtx). Copied into
+    // internal RAM one segment at a time — a single large send from PSRAM
+    // historically dropped SoftAP clients.
+    if (!scratch || scratch_len == 0) return ESP_ERR_INVALID_ARG;
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    // Required when the page on :80 fetches frames from :81 (different origin).
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
     size_t offset = 0;
     while (offset < len) {
         size_t n = len - offset;
-        if (n > sizeof(scratch)) n = sizeof(scratch);
+        if (n > scratch_len) n = scratch_len;
         memcpy(scratch, data + offset, n);
         if (httpd_resp_send_chunk(req, reinterpret_cast<const char *>(scratch), n) != ESP_OK) {
             return ESP_FAIL;
@@ -401,6 +480,15 @@ esp_err_t send_in_chunks(httpd_req_t *req, const uint8_t *data, size_t len)
         offset += n;
     }
     return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
+esp_err_t frame_options_handler(httpd_req_t *req)
+{
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, nullptr, 0);
 }
 
 esp_err_t read_body(httpd_req_t *req, char *buf, size_t cap)
@@ -714,13 +802,16 @@ esp_err_t frame_handler(httpd_req_t *req)
     // A recent viewer is what starts preview encoding. Recording it before
     // the wait lets the next camera frame begin compressing immediately.
     last_view_us = esp_timer_get_time();
-    if (!frame_mutex || !frame_ready || !published_packet || !transmit_packet) {
+    // Per-server TX context from URI user_ctx (port 80 → ctx0, port 81 → ctx1).
+    auto *ctx = static_cast<FrameTxCtx *>(req->user_ctx);
+    if (!ctx) ctx = &frame_tx_ctx[0];
+    if (!frame_mutex || !ctx->ready || !published_packet || !ctx->packet) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Frame buffer unavailable");
         return ESP_FAIL;
     }
     // Block until a frame newer than the last response is ready. Sending the
     // same JPEG again just fills the radio and drags the display rate down.
-    if (xSemaphoreTake(frame_ready, pdMS_TO_TICKS(800)) != pdTRUE) {
+    if (xSemaphoreTake(ctx->ready, pdMS_TO_TICKS(800)) != pdTRUE) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         httpd_resp_set_hdr(req, "Retry-After", "1");
         return httpd_resp_send(req, "Camera is starting", HTTPD_RESP_USE_STRLEN);
@@ -736,11 +827,18 @@ esp_err_t frame_handler(httpd_req_t *req)
         httpd_resp_set_hdr(req, "Retry-After", "1");
         return httpd_resp_send(req, "Camera is starting", HTTPD_RESP_USE_STRLEN);
     }
-    memcpy(transmit_packet, published_packet, published_bytes);
+    // Snapshot under the mutex, then release before the slow chunked send so
+    // JPEG publish and the other server's /frame are not blocked on Wi-Fi.
+    memcpy(ctx->packet, published_packet, published_bytes);
     const size_t send_bytes = published_bytes;
     xSemaphoreGive(frame_mutex);
 
-    return send_in_chunks(req, transmit_packet, send_bytes);
+    const esp_err_t send_err =
+        send_in_chunks(req, ctx->packet, send_bytes, ctx->scratch, sizeof(ctx->scratch));
+    if (send_err == ESP_OK) {
+        __atomic_fetch_add(&diag_http_ok, 1u, __ATOMIC_RELAXED);
+    }
+    return send_err;
 }
 
 int dns_question_end(const uint8_t *buf, int len)
@@ -835,14 +933,14 @@ void dns_server_task(void *)
     }
 }
 
-// Compresses the latest 200x148 sample on core 0. Doing it here keeps the
-// detector from stalling the camera; a synchronous encode was ~70 ms and
-// pulled the whole pipeline down to about 10 FPS.
-uint32_t preview_nonzero(int y0, int y1)
+// Compresses a preview slot on core 0. Masks are already filled on core 1;
+// a synchronous encode+mask path was ~70 ms and pulled the pipeline down.
+uint32_t preview_nonzero(const uint16_t *pixels, int y0, int y1)
 {
     uint32_t count = 0;
+    if (!pixels) return 0;
     for (int y = y0; y < y1; y += 2) {
-        const uint16_t *row = preview_pixels + (size_t)y * STREAM_WIDTH;
+        const uint16_t *row = pixels + (size_t)y * STREAM_WIDTH;
         for (int x = 0; x < (int)STREAM_WIDTH; x += 4) {
             if (row[x] != 0) ++count;
         }
@@ -854,26 +952,72 @@ void jpeg_preview_task(void *)
 {
     uint32_t encoded = 0;
     int64_t encode_total_us = 0;
+    int64_t wait_sum_us = 0, jpeg_sum_us = 0, pack_sum_us = 0, total_sum_us = 0;
+    int64_t wait_min = INT64_MAX, jpeg_min = INT64_MAX, pack_min = INT64_MAX, total_min = INT64_MAX;
+    int64_t wait_max = 0, jpeg_max = 0, pack_max = 0, total_max = 0;
+    uint32_t profile_n = 0;
     size_t last_jpeg_bytes = 0;
+    int64_t wait_t0 = esp_timer_get_time();
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        // Drop any stale copy of the preview this core cached, then read the
-        // lines the detector just wrote back to PSRAM.
-        esp_cache_msync(preview_pixels, PREVIEW_BYTES,
+        const int64_t wait_us = esp_timer_get_time() - wait_t0;
+        const int slot = __atomic_load_n(&preview_ready_slot, __ATOMIC_ACQUIRE);
+        if (slot < 0 || slot > 1 || !packet_bufs[0] || !packet_bufs[1]) {
+            __atomic_store_n(&encode_busy, 0, __ATOMIC_RELEASE);
+            wait_t0 = esp_timer_get_time();
+            continue;
+        }
+        PreviewSlot &ps = preview_slots[slot];
+        // Drop any stale cached lines, then encode JPEG only (masks already ready).
+        esp_cache_msync(ps.pixels, PREVIEW_BYTES,
                         ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+        esp_cache_msync(ps.green_mask, MASK_BYTES,
+                        ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+        esp_cache_msync(ps.laser_mask, MASK_BYTES,
+                        ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+
+        // Preview-only shadow lift on the JPEG source copy. sampled_frame /
+        // detection path never sees this buffer after publish memcpy.
+#if PREVIEW_TONE_ENABLE
+        ensure_preview_tone_lut();
+        tone_lut_apply_rgb565(ps.pixels, STREAM_WIDTH * STREAM_HEIGHT,
+                              g_preview_tone_lut);
+#endif
+
+        uint8_t *build = packet_bufs[packet_build_idx & 1];
+        int64_t jpeg_us = 0, pack_us = 0;
         const int64_t start_us = esp_timer_get_time();
-        const size_t packet_bytes = build_packet(staging_packet, preview_pixels,
-                                                  (int)STREAM_WIDTH, &preview_summary);
+        const size_t packet_bytes = build_packet(build, ps.pixels, (int)STREAM_WIDTH,
+                                                  &ps.summary, ps.green_mask, ps.laser_mask,
+                                                  &jpeg_us, &pack_us);
         const int64_t elapsed_us = esp_timer_get_time() - start_us;
         encode_total_us += elapsed_us;
+        wait_sum_us += wait_us;
+        jpeg_sum_us += jpeg_us;
+        pack_sum_us += pack_us;
+        total_sum_us += elapsed_us;
+        if (wait_us < wait_min) wait_min = wait_us;
+        if (wait_us > wait_max) wait_max = wait_us;
+        if (jpeg_us < jpeg_min) jpeg_min = jpeg_us;
+        if (jpeg_us > jpeg_max) jpeg_max = jpeg_us;
+        if (pack_us < pack_min) pack_min = pack_us;
+        if (pack_us > pack_max) pack_max = pack_us;
+        if (elapsed_us < total_min) total_min = elapsed_us;
+        if (elapsed_us > total_max) total_max = elapsed_us;
+        ++profile_n;
         if (packet_bytes && frame_mutex &&
             xSemaphoreTake(frame_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            memcpy(published_packet, staging_packet, packet_bytes);
+            // Pointer swap avoids memcpy of the finished packet into published.
+            published_packet = build;
             published_bytes = packet_bytes;
+            packet_build_idx ^= 1;
             frame_available = true;
             last_jpeg_bytes = packet_bytes - HEADER_BYTES - MASK_BYTES * 2 - TRAILER_BYTES;
             xSemaphoreGive(frame_mutex);
-            if (frame_ready) xSemaphoreGive(frame_ready);
+            __atomic_fetch_add(&diag_jpeg_ok, 1u, __ATOMIC_RELAXED);
+            // Wake each server independently; binary coalesce = latest frame only.
+            if (frame_ready_80) xSemaphoreGive(frame_ready_80);
+            if (video_server_ok && frame_ready_81) xSemaphoreGive(frame_ready_81);
         }
         __atomic_store_n(&encode_busy, 0, __ATOMIC_RELEASE);
         if (packet_bytes && (++encoded <= 2 || encoded % 30 == 0)) {
@@ -881,11 +1025,34 @@ void jpeg_preview_task(void *)
                      (unsigned)last_jpeg_bytes,
                      encoded < 30 ? (float)elapsed_us / 1000.0f
                                   : (float)encode_total_us / 30.0f / 1000.0f,
-                     (unsigned)preview_nonzero(0, 50),
-                     (unsigned)preview_nonzero(50, 100),
-                     (unsigned)preview_nonzero(100, (int)STREAM_HEIGHT));
+                     (unsigned)preview_nonzero(ps.pixels, 0, 50),
+                     (unsigned)preview_nonzero(ps.pixels, 50, 100),
+                     (unsigned)preview_nonzero(ps.pixels, 100, (int)STREAM_HEIGHT));
             if (encoded % 30 == 0) encode_total_us = 0;
         }
+        if (profile_n >= 30) {
+            ESP_LOGI(TAG,
+                     "JPEG stages ms avg/min/max over %u: wait %.1f/%.1f/%.1f "
+                     "jpeg %.1f/%.1f/%.1f pack %.1f/%.1f/%.1f build_total %.1f/%.1f/%.1f",
+                     (unsigned)profile_n,
+                     (float)wait_sum_us / profile_n / 1000.0f,
+                     wait_min == INT64_MAX ? 0.0f : (float)wait_min / 1000.0f,
+                     (float)wait_max / 1000.0f,
+                     (float)jpeg_sum_us / profile_n / 1000.0f,
+                     jpeg_min == INT64_MAX ? 0.0f : (float)jpeg_min / 1000.0f,
+                     (float)jpeg_max / 1000.0f,
+                     (float)pack_sum_us / profile_n / 1000.0f,
+                     pack_min == INT64_MAX ? 0.0f : (float)pack_min / 1000.0f,
+                     (float)pack_max / 1000.0f,
+                     (float)total_sum_us / profile_n / 1000.0f,
+                     total_min == INT64_MAX ? 0.0f : (float)total_min / 1000.0f,
+                     (float)total_max / 1000.0f);
+            profile_n = 0;
+            wait_sum_us = jpeg_sum_us = pack_sum_us = total_sum_us = 0;
+            wait_min = jpeg_min = pack_min = total_min = INT64_MAX;
+            wait_max = jpeg_max = pack_max = total_max = 0;
+        }
+        wait_t0 = esp_timer_get_time();
     }
 }
 } // namespace
@@ -942,13 +1109,35 @@ extern "C" bool web_server_start(void)
     // weakened association and caused clients to drop at ordinary distances.
 
     frame_mutex = xSemaphoreCreateMutex();
-    frame_ready = xSemaphoreCreateBinary();
-    staging_packet = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    published_packet = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    transmit_packet = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    preview_pixels = (uint16_t *)heap_caps_aligned_alloc(64, PREVIEW_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!frame_mutex || !frame_ready || !staging_packet || !published_packet ||
-        !transmit_packet || !preview_pixels) {
+    frame_ready_80 = xSemaphoreCreateBinary();
+    frame_ready_81 = xSemaphoreCreateBinary();
+    packet_bufs[0] = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    packet_bufs[1] = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    frame_tx_ctx[0].packet = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    frame_tx_ctx[1].packet = (uint8_t *)heap_caps_malloc(PACKET_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    frame_tx_ctx[0].ready = frame_ready_80;
+    frame_tx_ctx[1].ready = frame_ready_81;
+    published_packet = nullptr;
+    published_bytes = 0;
+    packet_build_idx = 0;
+    preview_ready_slot = 0;
+    video_server = nullptr;
+    video_server_ok = false;
+    for (int i = 0; i < 2; ++i) {
+        preview_slots[i].pixels = (uint16_t *)heap_caps_aligned_alloc(
+            64, PREVIEW_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        preview_slots[i].green_mask = (uint8_t *)heap_caps_malloc(
+            MASK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        preview_slots[i].laser_mask = (uint8_t *)heap_caps_malloc(
+            MASK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        preview_slots[i].summary = {};
+    }
+    if (!frame_mutex || !frame_ready_80 || !frame_ready_81 ||
+        !packet_bufs[0] || !packet_bufs[1] ||
+        !frame_tx_ctx[0].packet || !frame_tx_ctx[1].packet ||
+        !preview_slots[0].pixels || !preview_slots[1].pixels ||
+        !preview_slots[0].green_mask || !preview_slots[1].green_mask ||
+        !preview_slots[0].laser_mask || !preview_slots[1].laser_mask) {
         ESP_LOGE(TAG, "Could not allocate live-view buffers");
         return false;
     }
@@ -960,13 +1149,15 @@ extern "C" bool web_server_start(void)
         return false;
     }
 
+    // Port 80: UI + FC APIs. Port 81: video only (same SoftAP IP).
+    // Socket budget (with CONFIG_LWIP_MAX_SOCKETS raised): each httpd uses
+    // ~2 overhead sockets + max_open_sockets; DNS uses 1.
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
+    config.ctrl_port = 32768;
     config.stack_size = 8192;
     config.max_uri_handlers = 24;
-    // Leave sockets for the DNS responder. The HTTP server also keeps three
-    // sockets for itself, and lwIP only has ten total.
-    config.max_open_sockets = 4;
+    config.max_open_sockets = 3;
     config.lru_purge_enable = true;
     // Keep HTTP transfer work off core 1, which runs the detector.
     config.core_id = 0;
@@ -977,7 +1168,9 @@ extern "C" bool web_server_start(void)
     }
     const httpd_uri_t uris[] = {
         {.uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = nullptr},
-        {.uri = "/frame", .method = HTTP_GET, .handler = frame_handler, .user_ctx = nullptr},
+        // Fallback video endpoint on :80 if :81 fails to start or is blocked.
+        {.uri = "/frame", .method = HTTP_GET, .handler = frame_handler, .user_ctx = &frame_tx_ctx[0]},
+        {.uri = "/frame", .method = HTTP_OPTIONS, .handler = frame_options_handler, .user_ctx = nullptr},
         {.uri = "/api/fc/status", .method = HTTP_GET, .handler = fc_status_handler, .user_ctx = nullptr},
         {.uri = "/api/fc/motor-test", .method = HTTP_POST, .handler = fc_motor_test_handler, .user_ctx = nullptr},
         {.uri = "/api/fc/motors", .method = HTTP_POST, .handler = fc_motors_handler, .user_ctx = nullptr},
@@ -1003,6 +1196,46 @@ extern "C" bool web_server_start(void)
             return false;
         }
     }
+
+    httpd_config_t video_cfg = HTTPD_DEFAULT_CONFIG();
+    video_cfg.server_port = 81;
+    video_cfg.ctrl_port = 32769;
+    video_cfg.stack_size = 8192;
+    video_cfg.max_uri_handlers = 4;
+    video_cfg.max_open_sockets = 2;
+    video_cfg.lru_purge_enable = true;
+    video_cfg.core_id = 0;
+    video_cfg.task_priority = 3;
+    if ((err = httpd_start(&video_server, &video_cfg)) == ESP_OK) {
+        const httpd_uri_t video_uris[] = {
+            {.uri = "/frame", .method = HTTP_GET, .handler = frame_handler, .user_ctx = &frame_tx_ctx[1]},
+            {.uri = "/frame", .method = HTTP_OPTIONS, .handler = frame_options_handler, .user_ctx = nullptr},
+        };
+        video_server_ok = true;
+        for (const httpd_uri_t &uri : video_uris) {
+            if (httpd_register_uri_handler(video_server, &uri) != ESP_OK) {
+                ESP_LOGW(TAG, "Video URI %s failed; tearing down :81, using :80 /frame fallback",
+                         uri.uri);
+                video_server_ok = false;
+                break;
+            }
+        }
+        if (!video_server_ok) {
+            httpd_stop(video_server);
+            video_server = nullptr;
+            // Keep the binary object valid but detach it so publish never Gives
+            // a server that is not serving /frame, and no handler uses a null.
+            frame_tx_ctx[1].ready = nullptr;
+        } else {
+            ESP_LOGI(TAG, "Video HTTP server on port 81 (same SoftAP IP)");
+        }
+    } else {
+        ESP_LOGW(TAG, "Video HTTP server (:81) failed (%s); using :80 /frame fallback",
+                 esp_err_to_name(err));
+        video_server = nullptr;
+        video_server_ok = false;
+        frame_tx_ctx[1].ready = nullptr;
+    }
     // macOS leaves an access point the moment a browser opens it, because the
     // captive-portal check fails and eduroam is still the preferred network.
     // Answer every DNS name with this AP and serve the probe URLs above.
@@ -1010,8 +1243,9 @@ extern "C" bool web_server_start(void)
         ESP_LOGE(TAG, "DNS server task failed");
         return false;
     }
-    ESP_LOGI(TAG, "AP SSID: %s | password: %s | live view: http://192.168.4.1/ | free internal %u",
+    ESP_LOGI(TAG, "AP SSID: %s | password: %s | UI: http://192.168.4.1/ | video :%s | free internal %u",
              AP_SSID, AP_PASSWORD,
+             video_server_ok ? "81" : "80-fallback",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     // Encode the first couple of frames even before a browser connects, so
     // the size and cost show up in the log and the first page load is ready.
@@ -1019,22 +1253,55 @@ extern "C" bool web_server_start(void)
     return true;
 }
 
-extern "C" void web_server_publish_frame(const uint16_t *rgb565, int width, int height,
-                                          const camera_detection_summary_t *summary)
+extern "C" void web_server_diag_take_counters(web_server_diag_counters_t *out)
 {
-    if (!rgb565 || !summary || !preview_pixels || !jpeg_task_handle ||
-        width != (int)STREAM_WIDTH || height != (int)STREAM_HEIGHT) return;
+    if (!out) return;
+    out->publish_ok = __atomic_exchange_n(&diag_publish_ok, 0u, __ATOMIC_RELAXED);
+    out->publish_reject_busy = __atomic_exchange_n(&diag_publish_busy, 0u, __ATOMIC_RELAXED);
+    out->publish_reject_noview = __atomic_exchange_n(&diag_publish_noview, 0u, __ATOMIC_RELAXED);
+    out->jpeg_ok = __atomic_exchange_n(&diag_jpeg_ok, 0u, __ATOMIC_RELAXED);
+    out->http_frame_ok = __atomic_exchange_n(&diag_http_ok, 0u, __ATOMIC_RELAXED);
+}
+
+extern "C" void web_server_publish_frame(const uint16_t *rgb565, int width, int height,
+                                          const camera_detection_summary_t *summary,
+                                          const uint8_t *green_mask, const uint8_t *laser_mask,
+                                          size_t mask_bytes)
+{
+    if (!rgb565 || !summary || !green_mask || !laser_mask || !jpeg_task_handle ||
+        width != (int)STREAM_WIDTH || height != (int)STREAM_HEIGHT ||
+        mask_bytes != MASK_BYTES) return;
     // Nobody is watching, so keep the detector on the camera instead of
     // copying a preview that would only be thrown away.
     const int64_t viewed_us = last_view_us;
-    if (viewed_us == 0 || esp_timer_get_time() - viewed_us > 1500000) return;
-    if (__atomic_load_n(&encode_busy, __ATOMIC_ACQUIRE)) return;
+    if (viewed_us == 0 || esp_timer_get_time() - viewed_us > 1500000) {
+        __atomic_fetch_add(&diag_publish_noview, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    // Single in-flight encode. Detection/FC never block here.
+    if (__atomic_load_n(&encode_busy, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&diag_publish_busy, 1u, __ATOMIC_RELAXED);
+        return;
+    }
     __atomic_store_n(&encode_busy, 1, __ATOMIC_RELAXED);
-    memcpy(preview_pixels, rgb565, PREVIEW_BYTES);
-    preview_summary = *summary;
-    // The detector runs on the other core. Write the preview through to PSRAM
-    // before the encoder reads it, or the browser gets the top few rows and black.
-    esp_cache_msync(preview_pixels, PREVIEW_BYTES,
+
+    // Alternate slots so JPEG can finish reading while detection prepares the next.
+    static int write_slot = 0;
+    const int slot = write_slot;
+    write_slot ^= 1;
+    PreviewSlot &ps = preview_slots[slot];
+    memcpy(ps.pixels, rgb565, PREVIEW_BYTES);
+    memcpy(ps.green_mask, green_mask, MASK_BYTES);
+    memcpy(ps.laser_mask, laser_mask, MASK_BYTES);
+    ps.summary = *summary;
+    // Detection (core 1) wrote these; flush before JPEG (core 0) reads.
+    esp_cache_msync(ps.pixels, PREVIEW_BYTES,
                     ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+    esp_cache_msync(ps.green_mask, MASK_BYTES,
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+    esp_cache_msync(ps.laser_mask, MASK_BYTES,
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+    __atomic_store_n(&preview_ready_slot, slot, __ATOMIC_RELEASE);
     xTaskNotifyGive(jpeg_task_handle);
+    __atomic_fetch_add(&diag_publish_ok, 1u, __ATOMIC_RELAXED);
 }

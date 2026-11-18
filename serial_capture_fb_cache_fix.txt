@@ -1,0 +1,334 @@
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x1 (POWERON),boot:0x2b (SPI_FAST_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fce2820,len:0x13ec
+load:0x403c8700,len:0xccc
+load:0x403cb700,len:0x2edc
+entry 0x403c8918
+I (24) boot: ESP-IDF v5.5.6 2nd stage bootloader
+I (25) boot: compile time Nov  9 2026 15:02:41
+I (25) boot: chip revision: v0.2
+I (25) boot.esp32s3: Boot SPI Speed : 80MHz
+I (29) boot.esp32s3: SPI Mode       : DIO
+I (32) boot.esp32s3: SPI Flash Size : 8MB
+I (36) boot: Partition Table:
+I (39) boot: ## Label            Usage          Type ST Offset   Length
+I (45) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (52) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (58) boot:  2 factory          factory app      00 00 00010000 00300000
+I (65) boot:  3 storage          Unknown data     01 81 00310000 0007d000
+I (71) esp_image: segment 0: paddr=00010020 vaddr=3c0a0020 size=29734h (169780) map
+I (109) esp_image: segment 1: paddr=0003975c vaddr=3fc9a900 size=068bch ( 26812) load
+I (115) esp_image: segment 2: paddr=00040020 vaddr=42000020 size=96b08h (617224) map
+I (226) esp_image: segment 3: paddr=000d6b30 vaddr=3fca11bc size=02408h (  9224) load
+I (228) esp_image: segment 4: paddr=000d8f40 vaddr=40374000 size=168e4h ( 92388) load
+I (250) esp_image: segment 5: paddr=000ef82c vaddr=50000000 size=00020h (    32) load
+I (260) boot: Loaded app from partition at offset 0x10000
+I (266) octal_psram: vendor id    : 0x0d (AP)
+I (266) octal_psram: dev id       : 0x02 (generation 3)
+I (266) octal_psram: density      : 0x03 (64 Mbit)
+I (268) octal_psram: good-die     : 0x01 (Pass)
+I (273) octal_psram: Latency      : 0x01 (Fixed)
+I (277) octal_psram: VCC          : 0x01 (3V)
+I (281) octal_psram: SRF          : 0x01 (Fast Refresh)
+I (286) octal_psram: BurstType    : 0x01 (Hybrid Wrap)
+I (291) octal_psram: BurstLen     : 0x01 (32 Byte)
+I (295) octal_psram: Readlatency  : 0x02 (10 cycles@Fixed)
+I (301) octal_psram: DriveStrength: 0x00 (1/1)
+I (305) esp_psram: Found 8MB PSRAM device
+I (308) esp_psram: Speed: 40MHz
+I (311) cpu_start: Multicore app
+I (1045) esp_psram: SPI SRAM memory test OK
+I (1054) cpu_start: GPIO 44 and 43 are used as console UART I/O pins
+I (1054) cpu_start: Pro cpu start user code
+I (1054) cpu_start: cpu freq: 240000000 Hz
+I (1056) app_init: Application information:
+I (1060) app_init: Project name:     object_tracking
+I (1065) app_init: App version:      f91e5a1-dirty
+I (1069) app_init: Compile time:     Nov 13 2026 08:10:16
+I (1074) app_init: ELF file SHA256:  aee869f6a2a54fea...
+I (1079) app_init: ESP-IDF:          v5.5.6
+I (1083) efuse_init: Min chip rev:     v0.0
+I (1087) efuse_init: Max chip rev:     v0.99
+I (1091) efuse_init: Chip rev:         v0.2
+I (1095) heap_init: Initializing. RAM available for dynamic allocation:
+I (1102) heap_init: At 3FCAC4F8 len 0003D218 (244 KiB): RAM
+I (1107) heap_init: At 3FCE9710 len 00005724 (21 KiB): RAM
+I (1112) heap_init: At 3FCF0000 len 00008000 (32 KiB): DRAM
+I (1117) heap_init: At 600FE000 len 00001FE8 (7 KiB): RTCRAM
+I (1123) esp_psram: Adding pool of 8192K of PSRAM memory to heap allocator
+I (1130) spi_flash: detected chip: generic
+I (1133) spi_flash: flash io: dio
+W (1136) spi_flash: Detected size(16384k) larger than the size in the binary image header(8192k). Using the size in the binary image header.
+I (1149) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (1155) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (1162) main_task: Started on CPU0
+I (1172) esp_psram: Reserving pool of 32K of internal memory for DMA/internal allocations
+I (1172) main_task: Calling app_main()
+Starting RGB565 green and laser detector on Freenove ESP32-S3-WROOM
+I (1182) s3 ll_cam: DMA Channel=0
+I (1182) cam_hal: cam init ok
+I (1192) sccb-ng: pin_sda 4 pin_scl 5
+I (1192) sccb-ng: sccb_i2c_port=1
+I (1202) ov7760: Mismatch PID=0xe8
+I (1202) gc032a: Mismatch PID=0xf302
+I (1202) camera: Camera PID=0x9b VER=0x00 MIDL=0x00 MIDH=0x00
+I (1202) camera: Detected GC0308 camera
+I (1212) camera: Detected camera at address=0x21
+I (1452) cam_hal: PSRAM DMA mode disabled
+I (1452) s3 ll_cam: node_size: 3200, nodes_per_line: 1, lines_per_node: 4
+I (1452) s3 ll_cam: dma_half_buffer_min:  3200, dma_half_buffer:  6400, lines_per_half_buffer:  8, dma_buffer_size: 32000
+I (1462) cam_hal: buffer_size: 32000, half_buffer_size: 6400, node_buffer_size: 3200, node_cnt: 10, total_cnt: 37
+I (1472) cam_hal: Allocating 236800 Byte frame buffer in PSRAM
+I (1472) cam_hal: Allocating 236800 Byte frame buffer in PSRAM
+I (1482) cam_hal: cam config ok
+I (1482) gc0308: subsample win:600x444, ratio:0.666667
+I (1542) CAM: Initializing detector for actual frame 400x296 (236800 bytes)
+I (2282) GreenDetect: Sampling 400x296 -> 200x148 (step 2); queue 59200 B PSRAM; class_green 3700 B internal; masks 7400 B; outside 3700
+I (2292) GreenDetect: Laser track: confirm=2 hold=8 reacq=3 alpha=0.40..0.60 assoc=28..55 vel_a=0.35
+I (2332) pp: pp rom version: e7ae62f
+I (2332) net80211: net80211 rom version: e7ae62f
+I (2342) wifi:wifi driver task: 3fccafb8, prio:23, stack:6656, core=0
+cam_hal: EV-EOF-OVF
+I (2352) wifi:wifi firmware version: c6dceae
+I (2352) wifi:wifi certification version: v7.0
+I (2352) wifi:config NVS flash: enabled
+I (2352) wifi:config nano formatting: disabled
+I (2352) wifi:Init data frame dynamic rx buffer num: 32
+I (2362) wifi:Init static rx mgmt buffer num: 5
+I (2362) wifi:Init management short buffer num: 32
+I (2362) wifi:Init dynamic tx buffer num: 32
+I (2372) wifi:Init static tx FG buffer num: 2
+I (2372) wifi:Init static rx buffer size: 1600
+I (2382) wifi:Init static rx buffer num: 10
+I (2382) wifi:Init dynamic rx buffer num: 32
+I (2382) wifi_init: rx ba win: 6
+I (2392) wifi_init: accept mbox: 6
+I (2392) wifi_init: tcpip mbox: 32
+I (2392) wifi_init: udp mbox: 6
+I (2402) wifi_init: tcp mbox: 6
+I (2402) wifi_init: tcp tx win: 5760
+I (2402) wifi_init: tcp rx win: 5760
+I (2412) wifi_init: tcp mss: 1440
+I (2412) wifi_init: WiFi IRAM OP enabled
+I (2412) wifi_init: WiFi RX IRAM OP enabled
+I (2422) wifi:Set ps type: 0, coexist: 0
+I (2422) phy_init: phy_version 712,87e8c20e,Apr 13 2026,18:51:10
+I (2462) wifi:mode : softAP (44:1b:f6:93:3c:9d)
+I (2462) wifi:Total power save buffer number: 16
+I (2462) wifi:Init max length of beacon: 752/752
+I (2462) wifi:Init max length of beacon: 752/752
+I (2472) esp_netif_lwip: DHCP server started on interface WIFI_AP_DEF with IP: 192.168.4.1
+I (2482) WebCam: Access point radio started, free_internal=152083
+I (2492) WebCam: Video HTTP server on port 81 (same SoftAP IP)
+I (2492) WebCam: AP SSID: GreenLaserCam | password: LaserTrack30! | UI: http://192.168.4.1/ | video :81 | free internal 126611
+I (2492) WebCam: DNS server answering every name with 192.168.4.1
+I (2502) WebCam: Preview force-encode until +180 s for integrity checks
+I (2512) FcCmd: MAVLink2 UART TX=GPIO1 RX=GPIO2
+I (2522) fc_mav: MAVLink2 UART ready TX=1 RX=2 baud=115200
+I (2522) CAM: Camera sensor 00 00 009b 00
+I (2562) CAM: GC0308 manual exp=312 gain=10 AEC/AGC=0/0 auto-nudge 312..520 flicker=60Hz step=104 settle=6; regs 01=32 02=89 0f=01 e2=00 e3=68 03=01 04=e0 22=57 d2=10 50=15
+I (2572) main_task: Returned from app_main()
+I (2662) WebCam: msync C2M pix=ESP_OK green=ESP_OK laser=ESP_OK (slot 0)
+I (2662) WebCam: msync M2C pix=ESP_OK green=ESP_OK laser=ESP_OK (slot 0)
+I (2672) CAM: Auto exposure -> exp=312 gain=8 (bright=244 dark=172 mean=210 hot=0/1000)
+I (2682) WebCam: Banding (jpeg=preview): hp_max=3 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (2742) WebCam: Preview JPEG 3450 bytes, encode 56.7 ms, pixels top/mid/bot 1250/1250/1200
+I (2782) WebCam: msync C2M pix=ESP_OK green=ESP_OK laser=ESP_OK (slot 1)
+I (2782) WebCam: msync M2C pix=ESP_OK green=ESP_OK laser=ESP_OK (slot 1)
+I (2802) WebCam: Banding (jpeg=preview): hp_max=11 hp_edges=1 hp_cent=113 near_black_rows=0
+I (2852) WebCam: Preview JPEG 3495 bytes, encode 54.5 ms, pixels top/mid/bot 1250/1250/1200
+I (2892) WebCam: msync C2M pix=ESP_OK green=ESP_OK laser=ESP_OK (slot 0)
+I (2892) WebCam: msync M2C pix=ESP_OK green=ESP_OK laser=ESP_OK (slot 0)
+I (3002) WebCam: msync C2M pix=ESP_OK green=ESP_OK laser=ESP_OK (slot 1)
+I (3002) WebCam: msync M2C pix=ESP_OK green=ESP_OK laser=ESP_OK (slot 1)
+I (3022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (3022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (3022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (3442) CAM: Auto exposure -> exp=312 gain=6 (bright=165 dark=112 mean=139 hot=0/1000)
+I (4202) CAM: Auto exposure -> exp=312 gain=4 (bright=127 dark=72 mean=100 hot=0/1000)
+I (4952) CAM: Auto exposure hold exp=312 gain=4 (bright=94 dark=61 mean=78 hot=0/1000)
+I (5682) GreenDetect: Camera input rate 9.31 FPS
+I (5812) GreenDetect: Green target: not found
+I (5812) GreenDetect: Laser spot: not found (cands=0, lost)
+I (5822) GreenDetect: Processed rate 9.31 FPS; detector 107.9 ms/frame
+I (5822) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/20.5/22.5 ae_fin 0.02/0.01/0.03 detect 54.2/48.5/56.7 (green 43.2/37.5/45.6 [A 37.8/32.2/40.2 seed 5.3/5.3/5.6 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.5) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.3 fill 7.4/7.4/7.6) publish 5.77/5.63/6.57 ae_nudge 0.46/0.02/9.35
+I (5832) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (5852) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=0 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=29 http_ok=0 fb_cache_fail=0
+I (5872) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=78 contrast=67% darkest_row=2 mean=53 min=41 first=-1 centroid=-1 shift=0 dark_pix=7.9% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (5912) WebCam: Preview JPEG 2373 bytes, encode 52.2 ms, pixels top/mid/bot 1250/1250/1200
+I (5912) WebCam: JPEG stages ms avg/min/max over 30: wait 47.8/37.8/194.5 jpeg 50.2/39.0/55.0 pack 2.0/1.4/3.2 build_total 52.2/40.7/56.7
+I (6142) fc_mav: ESC_DIAG frames=0 ok=0 short=0 crc_fail=0 expire=0 last_len=0 age_ms=4294967295 rpm=0/0/0/0 valid=0
+I (8022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (8022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (8022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (8992) GreenDetect: Camera input rate 9.00 FPS
+I (9122) GreenDetect: Green target: not found
+I (9122) GreenDetect: Laser spot: not found (cands=0, lost)
+I (9132) GreenDetect: Processed rate 9.00 FPS; detector 107.8 ms/frame
+I (9132) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/22.1/22.6 ae_fin 0.01/0.01/0.02 detect 53.9/48.6/56.7 (green 42.9/37.7/45.8 [A 37.5/32.4/40.4 seed 5.4/5.3/5.8 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.7) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.2 fill 7.4/7.4/7.5) publish 5.72/5.64/6.11 ae_nudge 0.04/0.04/0.05
+I (9142) WebCam: Banding (jpeg=preview): hp_max=1 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (9162) GreenDetect: Counters (since last): cam_got=30 cam_q_drop=0 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (9182) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=78 contrast=69% darkest_row=0 mean=54 min=41 first=-1 centroid=-1 shift=0 dark_pix=8.0% hp_max=1 hp_edges=0 hp_cent=-1 hp_shift=0
+I (9222) WebCam: Preview JPEG 2407 bytes, encode 51.4 ms, pixels top/mid/bot 1250/1250/1200
+I (9222) WebCam: JPEG stages ms avg/min/max over 30: wait 44.3/39.1/70.6 jpeg 49.5/39.6/55.2 pack 1.9/1.4/3.1 build_total 51.4/41.4/56.6
+I (11142) fc_mav: ESC_DIAG frames=0 ok=0 short=0 crc_fail=0 expire=0 last_len=0 age_ms=4294967295 rpm=0/0/0/0 valid=0
+I (11572) CAM: Auto exposure hold exp=312 gain=4 (bright=94 dark=62 mean=78 hot=0/1000)
+I (12302) GreenDetect: Camera input rate 9.00 FPS
+I (12432) GreenDetect: Green target: not found
+I (12432) GreenDetect: Laser spot: not found (cands=0, lost)
+I (12442) GreenDetect: Processed rate 9.00 FPS; detector 107.8 ms/frame
+I (12442) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/22.1/22.6 ae_fin 0.02/0.01/0.02 detect 53.9/48.5/56.6 (green 42.9/37.6/45.7 [A 37.5/32.2/40.3 seed 5.4/5.3/5.8 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.3) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.3 fill 7.4/7.4/7.6) publish 5.75/5.63/6.21 ae_nudge 0.06/0.04/0.55
+I (12452) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (12462) GreenDetect: Counters (since last): cam_got=30 cam_q_drop=0 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (12492) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=78 contrast=70% darkest_row=0 mean=55 min=41 first=-1 centroid=-1 shift=0 dark_pix=7.8% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (12532) WebCam: Preview JPEG 2431 bytes, encode 51.5 ms, pixels top/mid/bot 1250/1250/1200
+I (12532) WebCam: JPEG stages ms avg/min/max over 30: wait 44.3/38.9/70.6 jpeg 49.5/39.6/54.8 pack 1.9/1.4/3.0 build_total 51.5/41.4/56.4
+I (13022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (13022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (13042) fc_mav: COMMAND_ACK cmd=511 result=0
+I (15602) GreenDetect: Camera input rate 9.00 FPS
+I (15742) GreenDetect: Green target: not found
+I (15742) GreenDetect: Laser spot: not found (cands=0, lost)
+I (15752) GreenDetect: Processed rate 9.00 FPS; detector 107.8 ms/frame
+I (15752) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/22.0/22.5 ae_fin 0.02/0.01/0.02 detect 54.0/48.5/56.8 (green 43.0/37.6/45.9 [A 37.6/32.2/40.5 seed 5.3/5.3/5.5 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.8) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.3 fill 7.4/7.4/7.6) publish 5.73/5.63/6.33 ae_nudge 0.05/0.04/0.06
+I (15762) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (15782) GreenDetect: Counters (since last): cam_got=30 cam_q_drop=0 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (15802) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=78 contrast=69% darkest_row=0 mean=54 min=41 first=-1 centroid=-1 shift=0 dark_pix=7.8% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (15842) WebCam: Preview JPEG 2424 bytes, encode 51.7 ms, pixels top/mid/bot 1250/1250/1200
+I (15842) WebCam: JPEG stages ms avg/min/max over 30: wait 44.1/39.2/70.9 jpeg 49.7/39.2/54.6 pack 1.9/1.4/2.9 build_total 51.7/40.9/56.1
+I (16142) fc_mav: ESC_DIAG frames=0 ok=0 short=0 crc_fail=0 expire=0 last_len=0 age_ms=4294967295 rpm=0/0/0/0 valid=0
+I (18022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (18022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (18022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (18192) CAM: Auto exposure hold exp=312 gain=4 (bright=82 dark=61 mean=73 hot=0/1000)
+I (18782) GreenDetect: Camera input rate 9.37 FPS
+I (19052) GreenDetect: Green target: not found
+I (19052) GreenDetect: Laser spot: not found (cands=0, lost)
+I (19062) GreenDetect: Processed rate 9.37 FPS; detector 107.8 ms/frame
+I (19062) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/21.9/22.5 ae_fin 0.02/0.01/0.03 detect 54.0/49.4/56.7 (green 43.0/37.8/45.8 [A 37.6/32.4/40.4 seed 5.3/5.3/5.5 growth 0.0/0.0/0.0 merge 0.01/0.01/0.01] laser 11.0/10.9/11.6) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.3 fill 7.4/7.4/7.6) publish 5.75/5.63/6.38 ae_nudge 0.06/0.04/0.54
+I (19072) WebCam: Banding (jpeg=preview): hp_max=1 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (19092) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (19112) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=78 contrast=69% darkest_row=0 mean=54 min=41 first=-1 centroid=-1 shift=0 dark_pix=7.7% hp_max=1 hp_edges=0 hp_cent=-1 hp_shift=0
+I (19152) WebCam: Preview JPEG 2427 bytes, encode 51.8 ms, pixels top/mid/bot 1250/1250/1200
+I (19152) WebCam: JPEG stages ms avg/min/max over 30: wait 43.9/38.6/71.4 jpeg 49.9/40.3/56.5 pack 1.9/1.4/3.3 build_total 51.8/42.3/58.0
+I (21142) fc_mav: ESC_DIAG frames=0 ok=0 short=0 crc_fail=0 expire=0 last_len=0 age_ms=4294967295 rpm=0/0/0/0 valid=0
+I (22012) GreenDetect: Camera input rate 9.37 FPS
+I (22362) GreenDetect: Green target: not found
+I (22362) GreenDetect: Laser spot: not found (cands=0, lost)
+I (22372) GreenDetect: Processed rate 9.37 FPS; detector 107.8 ms/frame
+I (22372) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/21.9/22.5 ae_fin 0.01/0.01/0.02 detect 54.0/49.2/56.9 (green 42.9/37.6/45.9 [A 37.5/32.2/40.4 seed 5.3/5.3/5.6 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.5) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.2 fill 7.4/7.4/7.5) publish 5.73/5.63/6.11 ae_nudge 0.05/0.04/0.05
+I (22382) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (22392) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (22422) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=78 contrast=67% darkest_row=0 mean=53 min=41 first=-1 centroid=-1 shift=0 dark_pix=7.8% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (22452) WebCam: Preview JPEG 2439 bytes, encode 51.5 ms, pixels top/mid/bot 1250/1250/1200
+I (22462) WebCam: JPEG stages ms avg/min/max over 30: wait 44.3/39.3/72.0 jpeg 49.6/40.3/55.1 pack 1.9/1.4/2.5 build_total 51.5/42.1/56.6
+I (23022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (23022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (23022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (24812) CAM: Auto exposure hold exp=312 gain=4 (bright=94 dark=61 mean=78 hot=0/1000)
+I (25192) GreenDetect: Camera input rate 9.37 FPS
+I (25672) GreenDetect: Green target: not found
+I (25672) GreenDetect: Laser spot: not found (cands=0, lost)
+I (25672) GreenDetect: Processed rate 9.37 FPS; detector 107.7 ms/frame
+I (25672) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/22.1/22.5 ae_fin 0.01/0.01/0.02 detect 53.9/49.1/56.1 (green 42.8/37.6/45.2 [A 37.4/32.3/39.9 seed 5.3/5.3/5.6 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.6) masks 11.5/11.4/11.8 (bits 4.1/4.1/4.3 fill 7.4/7.4/7.5) publish 5.73/5.63/6.22 ae_nudge 0.06/0.04/0.55
+I (25682) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (25702) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (25722) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=78 contrast=69% darkest_row=0 mean=54 min=41 first=-1 centroid=-1 shift=0 dark_pix=7.7% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (25762) WebCam: Preview JPEG 2426 bytes, encode 51.1 ms, pixels top/mid/bot 1250/1250/1200
+I (25762) WebCam: JPEG stages ms avg/min/max over 30: wait 44.7/39.4/71.4 jpeg 49.3/39.6/54.7 pack 1.8/1.4/2.8 build_total 51.1/41.4/56.4
+I (26142) fc_mav: ESC_DIAG frames=0 ok=0 short=0 crc_fail=0 expire=0 last_len=0 age_ms=4294967295 rpm=0/0/0/0 valid=0
+I (28022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (28022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (28022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (28412) GreenDetect: Camera input rate 9.37 FPS
+I (28982) GreenDetect: Green target: not found
+I (28982) GreenDetect: Laser spot: not found (cands=0, lost)
+I (28982) GreenDetect: Processed rate 9.37 FPS; detector 107.8 ms/frame
+I (28982) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/21.9/22.5 ae_fin 0.02/0.01/0.03 detect 54.1/49.3/56.8 (green 43.0/37.6/45.8 [A 37.6/32.2/40.5 seed 5.4/5.3/5.6 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.7) masks 11.5/11.4/11.8 (bits 4.1/4.1/4.2 fill 7.4/7.4/7.6) publish 5.72/5.64/6.10 ae_nudge 0.05/0.04/0.05
+I (28992) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (29012) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (29032) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=78 contrast=69% darkest_row=1 mean=54 min=41 first=-1 centroid=-1 shift=0 dark_pix=7.9% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (29072) WebCam: Preview JPEG 2409 bytes, encode 51.7 ms, pixels top/mid/bot 1250/1250/1200
+I (29072) WebCam: JPEG stages ms avg/min/max over 30: wait 44.0/38.5/71.4 jpeg 49.7/39.5/54.6 pack 2.0/1.4/4.2 build_total 51.7/41.3/56.1
+I (31142) fc_mav: ESC_DIAG frames=0 ok=0 short=0 crc_fail=0 expire=0 last_len=0 age_ms=4294967295 rpm=0/0/0/0 valid=0
+I (31422) CAM: Auto exposure hold exp=312 gain=4 (bright=93 dark=60 mean=77 hot=0/1000)
+I (31592) GreenDetect: Camera input rate 9.37 FPS
+I (32282) GreenDetect: Green target: not found
+I (32292) GreenDetect: Laser spot: not found (cands=0, lost)
+I (32292) GreenDetect: Processed rate 9.37 FPS; detector 107.8 ms/frame
+I (32292) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/21.9/22.6 ae_fin 0.02/0.01/0.03 detect 54.0/49.3/56.3 (green 42.9/37.8/45.4 [A 37.5/32.4/40.0 seed 5.3/5.3/5.5 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.7) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.3 fill 7.4/7.4/7.6) publish 5.74/5.63/6.36 ae_nudge 0.06/0.04/0.54
+I (32302) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (32322) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (32342) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=77 contrast=68% darkest_row=1 mean=53 min=41 first=-1 centroid=-1 shift=0 dark_pix=9.0% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (32382) WebCam: Preview JPEG 2367 bytes, encode 51.6 ms, pixels top/mid/bot 1250/1250/1200
+I (32382) WebCam: JPEG stages ms avg/min/max over 30: wait 44.2/38.9/72.3 jpeg 49.7/39.6/54.6 pack 1.9/1.4/2.6 build_total 51.6/41.4/56.1
+I (33022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (33022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (33022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (34822) GreenDetect: Camera input rate 9.37 FPS
+I (35592) GreenDetect: Green target: not found
+I (35592) GreenDetect: Laser spot: not found (cands=0, lost)
+I (35602) GreenDetect: Processed rate 9.37 FPS; detector 107.8 ms/frame
+I (35602) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/22.2/22.6 ae_fin 0.02/0.01/0.03 detect 54.1/49.0/56.6 (green 43.1/37.5/45.7 [A 37.7/32.2/40.3 seed 5.3/5.3/5.5 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.4) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.3 fill 7.4/7.4/7.6) publish 5.74/5.64/6.34 ae_nudge 0.05/0.04/0.05
+I (35612) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (35632) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (35652) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=77 contrast=68% darkest_row=1 mean=53 min=41 first=-1 centroid=-1 shift=0 dark_pix=9.2% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (35692) WebCam: Preview JPEG 2400 bytes, encode 51.8 ms, pixels top/mid/bot 1250/1250/1200
+I (35692) WebCam: JPEG stages ms avg/min/max over 30: wait 43.7/39.4/71.8 jpeg 49.9/41.1/54.7 pack 1.9/1.4/3.5 build_total 51.8/43.2/56.2
+I (36142) fc_mav: ESC_DIAG frames=0 ok=0 short=0 crc_fail=0 expire=0 last_len=0 age_ms=4294967295 rpm=0/0/0/0 valid=0
+I (38002) GreenDetect: Camera input rate 9.37 FPS
+I (38022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (38022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (38022) fc_mav: COMMAND_ACK cmd=511 result=0
+I (38042) CAM: Auto exposure hold exp=312 gain=4 (bright=86 dark=54 mean=70 hot=0/1000)
+I (38902) GreenDetect: Green target: not found
+I (38902) GreenDetect: Laser spot: not found (cands=0, lost)
+I (38912) GreenDetect: Processed rate 9.37 FPS; detector 107.8 ms/frame
+I (38912) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/21.8/22.6 ae_fin 0.02/0.01/0.03 detect 54.0/49.1/56.5 (green 43.0/37.6/45.5 [A 37.6/32.2/40.2 seed 5.3/5.3/5.5 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.5) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.3 fill 7.4/7.4/7.6) publish 5.71/5.63/6.05 ae_nudge 0.06/0.04/0.38
+I (38922) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (38942) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (38962) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=77 contrast=68% darkest_row=1 mean=53 min=41 first=-1 centroid=-1 shift=0 dark_pix=9.2% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (38992) WebCam: Preview JPEG 2408 bytes, encode 51.8 ms, pixels top/mid/bot 1250/1250/1200
+I (39002) WebCam: JPEG stages ms avg/min/max over 30: wait 44.0/39.5/72.3 jpeg 49.8/39.0/54.7 pack 1.9/1.4/2.6 build_total 51.8/40.7/56.3
+I (41142) fc_mav: ESC_DIAG frames=0 ok=0 short=0 crc_fail=0 expire=0 last_len=0 age_ms=4294967295 rpm=0/0/0/0 valid=0
+I (41222) GreenDetect: Camera input rate 9.37 FPS
+I (42212) GreenDetect: Green target: not found
+I (42212) GreenDetect: Laser spot: not found (cands=0, lost)
+I (42222) GreenDetect: Processed rate 9.37 FPS; detector 107.8 ms/frame
+I (42222) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/21.7/22.5 ae_fin 0.02/0.01/0.02 detect 54.0/49.1/56.5 (green 43.0/37.8/45.6 [A 37.6/32.4/40.2 seed 5.3/5.3/5.5 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.6) masks 11.5/11.4/11.9 (bits 4.1/4.1/4.5 fill 7.4/7.4/7.6) publish 5.74/5.64/6.43 ae_nudge 0.04/0.04/0.06
+I (42232) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (42252) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (42272) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=77 contrast=68% darkest_row=1 mean=53 min=41 first=-1 centroid=-1 shift=0 dark_pix=9.1% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (42302) WebCam: Preview JPEG 2420 bytes, encode 51.7 ms, pixels top/mid/bot 1250/1250/1200
+I (42312) WebCam: JPEG stages ms avg/min/max over 30: wait 43.9/39.5/72.9 jpeg 49.8/40.0/54.6 pack 1.9/1.4/3.4 build_total 51.7/41.8/56.0
+I (43042) fc_mav: COMMAND_ACK cmd=511 result=0
+I (43042) fc_mav: COMMAND_ACK cmd=511 result=0
+I (43042) fc_mav: COMMAND_ACK cmd=511 result=0
+I (44402) GreenDetect: Camera input rate 9.37 FPS
+I (44662) CAM: Auto exposure hold exp=312 gain=4 (bright=85 dark=54 mean=70 hot=0/1000)
+I (45522) GreenDetect: Green target: not found
+I (45522) GreenDetect: Laser spot: not found (cands=0, lost)
+I (45522) GreenDetect: Processed rate 9.37 FPS; detector 107.7 ms/frame
+I (45522) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/22.0/22.5 ae_fin 0.02/0.01/0.03 detect 53.9/48.9/56.4 (green 42.8/37.6/45.3 [A 37.4/32.2/39.9 seed 5.3/5.3/5.4 growth 0.0/0.0/0.0 merge 0.01/0.01/0.03] laser 11.0/10.9/11.5) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.2 fill 7.4/7.4/7.6) publish 5.75/5.64/6.11 ae_nudge 0.06/0.03/0.55
+I (45542) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (45552) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (45572) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=77 contrast=68% darkest_row=2 mean=53 min=41 first=-1 centroid=-1 shift=0 dark_pix=8.8% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (45612) WebCam: Preview JPEG 2439 bytes, encode 50.9 ms, pixels top/mid/bot 1250/1250/1200
+I (45612) WebCam: JPEG stages ms avg/min/max over 30: wait 44.8/39.6/72.5 jpeg 49.1/39.0/54.6 pack 1.9/1.4/3.2 build_total 50.9/40.6/56.1
+I (46142) fc_mav: ESC_DIAG frames=0 ok=0 short=0 crc_fail=0 expire=0 last_len=0 age_ms=4294967295 rpm=0/0/0/0 valid=0
+I (47582) GreenDetect: Camera input rate 9.50 FPS
+I (48042) fc_mav: COMMAND_ACK cmd=511 result=0
+I (48042) fc_mav: COMMAND_ACK cmd=511 result=0
+I (48042) fc_mav: COMMAND_ACK cmd=511 result=0
+I (48832) GreenDetect: Green target: not found
+I (48832) GreenDetect: Laser spot: not found (cands=0, lost)
+I (48832) GreenDetect: Processed rate 9.37 FPS; detector 107.8 ms/frame
+I (48832) GreenDetect: Stages ms avg/min/max over 30: sample 22.3/21.9/22.6 ae_fin 0.02/0.01/0.03 detect 54.1/48.9/56.8 (green 43.1/37.6/45.8 [A 37.7/32.2/40.4 seed 5.3/5.3/5.5 growth 0.0/0.0/0.0 merge 0.01/0.01/0.02] laser 11.0/10.9/11.6) masks 11.5/11.4/11.7 (bits 4.1/4.1/4.3 fill 7.4/7.4/7.5) publish 5.73/5.63/6.11 ae_nudge 0.04/0.04/0.05
+I (48862) GreenDetect: Counters (since last): cam_got=31 cam_q_drop=1 det_proc=30 pub_ok=30 pub_busy=0 pub_noview=0 jpeg_ok=30 http_ok=0 fb_cache_fail=0
+I (48882) GreenDetect: Banding (sample=camera FB): dark_rows avg=0.0 max=0 max_run=0 shift_abs_avg=0.0 last mean=77 contrast=68% darkest_row=0 mean=53 min=41 first=-1 centroid=-1 shift=0 dark_pix=9.1% hp_max=2 hp_edges=0 hp_cent=-1 hp_shift=0
+I (48842) WebCam: Banding (jpeg=preview): hp_max=2 hp_edges=0 hp_cent=-1 near_black_rows=0
+I (48952) WebCam: Preview JPEG 2398 bytes, encode 51.6 ms, pixels top/mid/bot 1250/1250/1200
+I (48952) WebCam: JPEG stages ms avg/min/max over 30: wait 43.8/39.4/72.6 jpeg 49.7/39.1/54.6 pack 1.9/1.4/3.2 build_total 51.6/40.7/56.4
