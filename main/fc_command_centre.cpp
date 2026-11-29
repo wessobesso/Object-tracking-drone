@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "auto_flight.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "fc_mavlink.h"
@@ -24,10 +25,10 @@ constexpr float kRadToDeg = 57.2957795f;
 SemaphoreHandle_t state_mutex;
 fc_command_status_t state;
 uint16_t commanded_motors[FC_MOTOR_COUNT];
-// Defaults: M1–M3 = 1.00×, M4 = 0.60× (replacement motor, motor-test only).
+// Identical unity motor-test scaling for all four motors.
 uint16_t motor_scale_permille[FC_MOTOR_COUNT] = {
     FC_MOTOR_SCALE_UNITY, FC_MOTOR_SCALE_UNITY,
-    FC_MOTOR_SCALE_UNITY, FC_MOTOR_SCALE_M4_DEFAULT};
+    FC_MOTOR_SCALE_UNITY, FC_MOTOR_SCALE_UNITY};
 uint16_t motors_sent_pwm[FC_MOTOR_COUNT] = {
     FC_MOTOR_MIN, FC_MOTOR_MIN, FC_MOTOR_MIN, FC_MOTOR_MIN};
 uint16_t commanded_throttle_pct = 0;  // 0..1000 (0.1% units)
@@ -56,8 +57,7 @@ uint16_t clamp_motor_scale(uint16_t scale)
     return scale;
 }
 
-// Map logical motor-test command → ESC PWM with per-motor scale.
-// scale=1000 → identity. Higher-KV motors typically need scale < 1000 so RPM matches.
+// Map logical motor-test command → ESC PWM with per-motor scale (1000 = identity).
 uint16_t apply_motor_scale(uint16_t logical_pwm, uint16_t scale)
 {
     if (logical_pwm <= FC_MOTOR_MIN) return FC_MOTOR_MIN;
@@ -82,19 +82,18 @@ uint32_t now_ms(void)
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
-// Drop live ESC RPM display + stored calibration samples (stop/revoke/disarm/link-loss).
+// Drop live ESC RPM display (stop/revoke/disarm/link-loss).
 // Caller must hold state_mutex when touching state, or call the locked wrapper below.
-void clear_rpm_calibration_unlocked(void)
+void clear_esc_telem_unlocked(void)
 {
     state.esc_telem_valid = false;
     for (int i = 0; i < FC_MOTOR_COUNT; ++i) {
         state.esc_rpm[i] = 0;
-        state.rpm_sample_rpm[i] = 0;
-        state.rpm_sample_logical[i] = 0;
-        state.rpm_sample_valid[i] = false;
+        state.esc_count[i] = 0;
     }
     fc_mavlink_invalidate_esc_telemetry();
 }
+
 
 void pin_status_text(const char *text, uint32_t hold_ms)
 {
@@ -303,6 +302,30 @@ bool send_rc_override_now(bool armed, uint16_t thr_pct)
     return fc_mavlink_rc_override(FC_RC_PWM_TRIM, FC_RC_PWM_TRIM, thr, FC_RC_PWM_TRIM);
 }
 
+bool send_auto_rc_override_now(bool armed, uint16_t roll, uint16_t pitch,
+                               uint16_t thr_pct, uint16_t yaw)
+{
+    const uint16_t target = throttle_pct_to_pwm(thr_pct, armed);
+    const uint16_t thr = slew_throttle_pwm(target);
+    if (roll < FC_RC_PWM_MIN) roll = FC_RC_PWM_MIN;
+    if (roll > FC_RC_PWM_MAX) roll = FC_RC_PWM_MAX;
+    if (pitch < FC_RC_PWM_MIN) pitch = FC_RC_PWM_MIN;
+    if (pitch > FC_RC_PWM_MAX) pitch = FC_RC_PWM_MAX;
+    if (yaw < FC_RC_PWM_MIN) yaw = FC_RC_PWM_MIN;
+    if (yaw > FC_RC_PWM_MAX) yaw = FC_RC_PWM_MAX;
+    static uint16_t last_r = 0, last_p = 0, last_thr = 0, last_pct = 0xFFFF;
+    if (roll != last_r || pitch != last_p || thr != last_thr || thr_pct != last_pct) {
+        ESP_LOGI(TAG, "AUTO RC roll=%u pitch=%u yaw=%u pct=%u/10%% thr=%u armed=%d",
+                 (unsigned)roll, (unsigned)pitch, (unsigned)yaw,
+                 (unsigned)thr_pct, (unsigned)thr, (int)armed);
+        last_r = roll;
+        last_p = pitch;
+        last_thr = thr;
+        last_pct = thr_pct;
+    }
+    return fc_mavlink_rc_override(roll, pitch, thr, yaw);
+}
+
 void cut_flight_inputs(void)
 {
     commanded_throttle_pct = 0;
@@ -321,12 +344,14 @@ void mark_link_lost(void)
 {
     bool was_motor = false;
     bool was_flight = false;
+    bool was_auto = false;
     bool was_armed = false;
     uint16_t last_thr = 0;
 
     if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         was_motor = state.motor_test_enabled;
         was_flight = state.flight_enabled;
+        was_auto = state.auto_enabled;
         was_armed = state.fc_armed;  // last known — do not invent "disarmed"
         last_thr = commanded_throttle_pct;
 
@@ -334,17 +359,26 @@ void mark_link_lost(void)
         state.motor_test_enabled = false;
         state.msp_arming_allowed = false;
         state.motors_allowed = false;
-        // Keep flight_enabled / fc_armed as last known for UI; clear thrust command.
+        // C3: clear AUTO ownership immediately so reconnect cannot resume RC.
+        // Manual flight_enabled kept as last-known for UI (existing behavior).
+        if (was_auto) {
+            state.auto_enabled = false;
+        }
         commanded_throttle_pct = 0;
         state.throttle_pct = 0;
+        slewed_throttle_pwm = FC_RC_THR_ZERO;
         fill_value(state.motors, FC_MOTOR_COUNT, FC_MOTOR_MIN);
         fill_value(commanded_motors, FC_MOTOR_COUNT, FC_MOTOR_MIN);
-        clear_rpm_calibration_unlocked();
+        clear_esc_telem_unlocked();
 
-        if (was_flight && was_armed) {
-            set_status_text("Link lost (armed) — RC stop, GCS HB stop; no auto-disarm");
-        } else if (was_flight) {
-            set_status_text("Link lost (disarmed) — RC overrides stopped");
+        if ((was_flight || was_auto) && was_armed) {
+            set_status_text(was_auto
+                ? "Link lost (AUTO) — RC stop, AUTO aborted, GCS HB stop; no ESP disarm"
+                : "Link lost (armed) — RC stop, GCS HB stop; no auto-disarm");
+        } else if (was_flight || was_auto) {
+            set_status_text(was_auto
+                ? "Link lost — AUTO aborted (clear latch to restart)"
+                : "Link lost (disarmed) — RC overrides stopped");
         } else if (was_motor) {
             set_status_text("Link lost — motor test stopped");
         } else {
@@ -359,16 +393,21 @@ void mark_link_lost(void)
         ESP_LOGW(TAG, "Link lost — motor test stopped (no disarm)");
     }
 
-    if (was_flight) {
+    // C3: terminate AUTO session/FSM; do not disarm; do not leave thr setpoints live.
+    if (was_auto) {
+        auto_flight_on_link_lost();
+    }
+
+    if (was_flight || was_auto) {
         // Intentionally do NOT send a final thr=0 override while armed:
         // that can make STABILIZE+min-throttle look "landed" and invite a disarm.
         // Cease override stream; ArduPilot ages out via RC_OVERRIDE_TIME.
         if (was_armed) {
             gcs_heartbeat_tx_enabled = false;
             ESP_LOGW(TAG,
-                     "Link lost while armed (thr was %u/10%%) — stopped RC overrides + GCS HB; "
+                     "Link lost while armed (thr was %u/10%% auto=%d) — stopped RC overrides + GCS HB; "
                      "ArduPilot FS_GCS handles airborne failsafe; no ESP disarm",
-                     (unsigned)last_thr);
+                     (unsigned)last_thr, (int)was_auto);
         } else {
             // Disarmed on ground: safe to publish min throttle once, keep HB for reconnect.
             cut_flight_inputs();
@@ -431,27 +470,15 @@ void service_task(void *)
                 if (fc_mavlink_get_esc_telemetry(&esc)) {
                     state.esc_telem_valid = true;
                     for (int i = 0; i < FC_MOTOR_COUNT; ++i) {
+                        // esc.rpm[i] = AP ESC(i+1) / SERVO(i+1) channel — not test order.
                         state.esc_rpm[i] = esc.rpm[i];
-                        // Capture calibration sample only while that motor's logical
-                        // cmd is active and eRPM is non-zero. Tag with logical cmd so
-                        // Suggest never mixes readings from different test commands.
-                        if (state.motor_test_enabled &&
-                            commanded_motors[i] > FC_MOTOR_MIN &&
-                            esc.rpm[i] > 0) {
-                            state.rpm_sample_rpm[i] = esc.rpm[i];
-                            state.rpm_sample_logical[i] = commanded_motors[i];
-                            state.rpm_sample_valid[i] = true;
-                        }
+                        state.esc_count[i] = esc.count[i];
                     }
                 } else {
-                    // Live telem expired/missing: clear displayed RPM, drop samples
-                    // (never reuse stale readings), and disable suggestions.
                     state.esc_telem_valid = false;
                     for (int i = 0; i < FC_MOTOR_COUNT; ++i) {
                         state.esc_rpm[i] = 0;
-                        state.rpm_sample_rpm[i] = 0;
-                        state.rpm_sample_logical[i] = 0;
-                        state.rpm_sample_valid[i] = false;
+                        state.esc_count[i] = 0;
                     }
                 }
                 state.throttle_pct = commanded_throttle_pct;
@@ -479,6 +506,14 @@ void service_task(void *)
                     } else {
                         set_status_text("Motor test authorized (props off)");
                     }
+                } else if (!pinned && state.auto_enabled) {
+                    auto_flight_status_t as = {};
+                    auto_flight_get_status(&as);
+                    // Bound each %s so "AUTO " + name + " | " + status fits in 96.
+                    snprintf(state.status_text, sizeof(state.status_text),
+                             "AUTO %.28s | %.55s",
+                             auto_flight_state_name(as.state),
+                             as.status[0] ? as.status : "running");
                 } else if (!pinned && state.flight_enabled) {
                     if (state.fc_armed) {
                         snprintf(state.status_text, sizeof(state.status_text),
@@ -506,7 +541,17 @@ void service_task(void *)
                 (void)fc_mavlink_request_attitude(100000);
                 (void)fc_mavlink_request_servo_output_raw(100000);
                 // ESC eRPM if FC has bidirectional DShot / ESC telem configured
-                (void)fc_mavlink_request_esc_telemetry(200000);
+                (void)fc_mavlink_request_esc_telemetry(100000);
+                bool auto_on_req = false;
+                if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    auto_on_req = state.auto_enabled;
+                    xSemaphoreGive(state_mutex);
+                }
+                if (auto_on_req) {
+                    (void)fc_mavlink_request_scaled_imu(50000);
+                    (void)fc_mavlink_request_extended_sys_state(200000);
+                    (void)fc_mavlink_request_sys_status(500000);
+                }
                 attitude_requested = true;
                 last_att_req = t;
             }
@@ -519,11 +564,13 @@ void service_task(void *)
 
         bool test_on = false;
         bool flight_on = false;
+        bool auto_on = false;
         bool armed = false;
         uint16_t thr = 0;
         if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             test_on = state.motor_test_enabled && state.fc_connected;
             flight_on = state.flight_enabled && state.fc_connected;
+            auto_on = state.auto_enabled && state.fc_connected;
             armed = state.fc_armed;
             thr = commanded_throttle_pct;
             xSemaphoreGive(state_mutex);
@@ -536,13 +583,38 @@ void service_task(void *)
             last_motor_tx = t;
         }
 
-        // Refresh RC overrides only while linked. On link loss the stream stops so
-        // ArduPilot RC_OVERRIDE_TIME expires (no indefinite stale throttle).
-        // Throttle forced low if disarmed.
-        if (flight_on && (t - last_rc_tx >= (uint32_t)kRcOverridePeriodMs)) {
+        // Mutual exclusion: AUTO and manual never both stream RC overrides.
+        if (auto_on && (t - last_rc_tx >= (uint32_t)kRcOverridePeriodMs)) {
+            auto_flight_tick(t);
+            auto_flight_rc_t rc = {};
+            auto_flight_get_rc(&rc);
+            if (rc.streaming) {
+                const uint16_t send_thr = armed ? rc.thr_pct : 0;
+                send_auto_rc_override_now(armed, rc.roll_pwm, rc.pitch_pwm,
+                                          send_thr, rc.yaw_pwm);
+                if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    state.throttle_pct = send_thr;
+                    state.rc_thr_pwm = slewed_throttle_pwm;
+                    xSemaphoreGive(state_mutex);
+                }
+            }
+            last_rc_tx = t;
+        } else if (flight_on && (t - last_rc_tx >= (uint32_t)kRcOverridePeriodMs)) {
+            // Refresh RC overrides only while linked. On link loss the stream stops so
+            // ArduPilot RC_OVERRIDE_TIME expires (no indefinite stale throttle).
+            // Throttle forced low if disarmed.
             const uint16_t send_thr = armed ? thr : 0;
             send_rc_override_now(armed, send_thr);
             last_rc_tx = t;
+        } else if (!auto_on && !flight_on) {
+            // C3: do NOT advance thr-producing AUTO states without a link.
+            // Only tick non-producing latch/abort/unconfirmed-land status paths.
+            if (auto_flight_emergency_latched() || auto_flight_link_loss_latched()) {
+                auto_flight_tick(t);
+            } else if (auto_flight_session_active()) {
+                // Session flagged active but no link/auto_enabled — force abort.
+                auto_flight_on_link_lost();
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -563,9 +635,8 @@ extern "C" bool fc_command_centre_start(void)
     fill_value(commanded_motors, FC_MOTOR_COUNT, FC_MOTOR_MIN);
     fill_value(motors_sent_pwm, FC_MOTOR_COUNT, FC_MOTOR_MIN);
     for (int i = 0; i < FC_MOTOR_COUNT; ++i) {
-        const uint16_t def = (i == 3) ? FC_MOTOR_SCALE_M4_DEFAULT : FC_MOTOR_SCALE_UNITY;
-        motor_scale_permille[i] = def;
-        state.motor_scale[i] = def;
+        motor_scale_permille[i] = FC_MOTOR_SCALE_UNITY;
+        state.motor_scale[i] = FC_MOTOR_SCALE_UNITY;
     }
     commanded_throttle_pct = 0;
     slewed_throttle_pwm = FC_RC_THR_ZERO;
@@ -583,7 +654,9 @@ extern "C" bool fc_command_centre_start(void)
 
     fc_mavlink_send_heartbeat();
 
-    if (xTaskCreatePinnedToCore(service_task, "fc_mav", 5120, nullptr, 3, nullptr, 0) != pdPASS) {
+    auto_flight_init();
+
+    if (xTaskCreatePinnedToCore(service_task, "fc_mav", 6144, nullptr, 3, nullptr, 0) != pdPASS) {
         ESP_LOGE(TAG, "Could not start FC service task");
         set_status_text("FC task failed");
         return false;
@@ -630,6 +703,11 @@ extern "C" bool fc_command_centre_set_motor_test(bool enable)
             xSemaphoreGive(state_mutex);
             return false;
         }
+        if (state.auto_enabled) {
+            set_status_text("Stop autonomous flight first");
+            xSemaphoreGive(state_mutex);
+            return false;
+        }
         state.motor_test_enabled = true;
         state.msp_arming_allowed = true;
         state.motors_allowed = true;
@@ -650,7 +728,7 @@ extern "C" bool fc_command_centre_set_motor_test(bool enable)
         state.msp_arming_allowed = false;
         state.motors_allowed = false;
         fill_value(state.motors, FC_MOTOR_COUNT, FC_MOTOR_MIN);
-        clear_rpm_calibration_unlocked();
+        clear_esc_telem_unlocked();
         set_status_text("Motor test locked");
         xSemaphoreGive(state_mutex);
     }
@@ -710,7 +788,7 @@ extern "C" bool fc_command_centre_stop_motors(void)
     if (state_mutex && xSemaphoreTake(state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         fill_value(state.motors, FC_MOTOR_COUNT, FC_MOTOR_MIN);
         fill_value(state.motors_sent, FC_MOTOR_COUNT, FC_MOTOR_MIN);
-        clear_rpm_calibration_unlocked();
+        clear_esc_telem_unlocked();
         xSemaphoreGive(state_mutex);
     } else {
         fc_mavlink_invalidate_esc_telemetry();
@@ -731,6 +809,11 @@ extern "C" bool fc_command_centre_set_flight(bool enable)
         }
         if (state.motor_test_enabled) {
             set_status_text("Revoke motor test first");
+            xSemaphoreGive(state_mutex);
+            return false;
+        }
+        if (state.auto_enabled) {
+            set_status_text("Stop autonomous flight first");
             xSemaphoreGive(state_mutex);
             return false;
         }
@@ -785,7 +868,7 @@ extern "C" bool fc_command_centre_set_flight(bool enable)
         commanded_throttle_pct = 0;
         state.throttle_pct = 0;
         slewed_throttle_pwm = FC_RC_THR_ZERO;
-        clear_rpm_calibration_unlocked();
+        clear_esc_telem_unlocked();
         set_status_text("Revoking — FORCE DISARM…");
         xSemaphoreGive(state_mutex);
     } else {
@@ -843,6 +926,77 @@ extern "C" bool fc_command_centre_set_flight(bool enable)
     return got_ack && result == MAV_RESULT_ACCEPTED;
 }
 
+extern "C" bool fc_command_centre_set_auto(bool enable)
+{
+    if (!state_mutex) return false;
+
+    if (enable) {
+        if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+        if (!state.fc_connected) {
+            set_status_text("Cannot enable AUTO — FC offline");
+            xSemaphoreGive(state_mutex);
+            return false;
+        }
+        if (state.flight_enabled) {
+            set_status_text("Revoke manual flight first");
+            xSemaphoreGive(state_mutex);
+            return false;
+        }
+        if (state.motor_test_enabled) {
+            set_status_text("Revoke motor test first");
+            xSemaphoreGive(state_mutex);
+            return false;
+        }
+        state.auto_enabled = true;
+        commanded_throttle_pct = 0;
+        state.throttle_pct = 0;
+        slewed_throttle_pwm = FC_RC_THR_ZERO;
+        set_status_text("AUTO session — STABILIZE");
+        xSemaphoreGive(state_mutex);
+
+        cut_flight_inputs();
+        if (!fc_mavlink_set_mode_stabilize()) {
+            if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                state.auto_enabled = false;
+                set_status_text("AUTO STABILIZE send failed");
+                xSemaphoreGive(state_mutex);
+            }
+            return false;
+        }
+        (void)fc_mavlink_request_attitude(100000);
+        (void)fc_mavlink_request_scaled_imu(50000);
+        (void)fc_mavlink_request_extended_sys_state(200000);
+        (void)fc_mavlink_request_sys_status(500000);
+        (void)fc_mavlink_request_servo_output_raw(100000);
+        ESP_LOGW(TAG, "AUTO session ON — RC_CHANNELS_OVERRIDE owned by auto_flight");
+        return true;
+    }
+
+    if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        state.auto_enabled = false;
+        commanded_throttle_pct = 0;
+        state.throttle_pct = 0;
+        slewed_throttle_pwm = FC_RC_THR_ZERO;
+        set_status_text("AUTO session ended");
+        xSemaphoreGive(state_mutex);
+    } else {
+        state.auto_enabled = false;
+    }
+    ESP_LOGW(TAG, "AUTO session OFF");
+    return true;
+}
+
+extern "C" bool fc_command_centre_auto_enabled(void)
+{
+    if (!state_mutex) return false;
+    bool on = false;
+    if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        on = state.auto_enabled;
+        xSemaphoreGive(state_mutex);
+    }
+    return on;
+}
+
 extern "C" bool fc_command_centre_set_throttle(uint16_t pct)
 {
     if (!state_mutex) return false;
@@ -884,8 +1038,8 @@ extern "C" bool fc_command_centre_arm(bool arm)
             xSemaphoreGive(state_mutex);
             return false;
         }
-        if (!state.flight_enabled) {
-            set_status_text("Authorize flight first");
+        if (!state.flight_enabled && !state.auto_enabled) {
+            set_status_text("Authorize flight or AUTO first");
             xSemaphoreGive(state_mutex);
             return false;
         }
@@ -960,7 +1114,7 @@ extern "C" bool fc_command_centre_arm(bool arm)
     cut_flight_inputs();  // keep thr low while disarm processes
     if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         state.throttle_pct = 0;
-        clear_rpm_calibration_unlocked();
+        clear_esc_telem_unlocked();
         set_status_text(ok ? "Disarm requested" : "Disarm send failed");
         xSemaphoreGive(state_mutex);
     } else {
@@ -980,11 +1134,12 @@ extern "C" bool fc_command_centre_disarm(void)
     if (state_mutex && xSemaphoreTake(state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         state.motor_test_enabled = false;
         state.flight_enabled = false;
+        state.auto_enabled = false;
         state.msp_arming_allowed = false;
         state.motors_allowed = false;
         state.throttle_pct = 0;
         fill_value(state.motors, FC_MOTOR_COUNT, FC_MOTOR_MIN);
-        clear_rpm_calibration_unlocked();
+        clear_esc_telem_unlocked();
         set_status_text(ok ? "Disarmed / locked" : "Disarm send failed");
         xSemaphoreGive(state_mutex);
     } else {
@@ -992,3 +1147,4 @@ extern "C" bool fc_command_centre_disarm(void)
     }
     return ok;
 }
+

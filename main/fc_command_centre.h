@@ -2,6 +2,7 @@
 #define FC_COMMAND_CENTRE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -47,19 +48,18 @@ extern "C" {
 
 // Motor-test command scale (permille). 1000 = 1.0. Applied only to DO_MOTOR_TEST
 // PWM: out = MIN + (cmd-MIN)*scale/1000. Does NOT affect STABILIZE RC mixing
-// (ArduPilot mixer remains authoritative in flight — match RPM via ESC config).
-// Defaults: M1–M3 = 1000 (1.00×), M4 = 600 (0.60×) for replacement-motor bench.
+// (ArduPilot mixer remains authoritative in flight). Defaults: all motors 1.00×.
 #define FC_MOTOR_SCALE_MIN     500   /* 0.50× */
 #define FC_MOTOR_SCALE_MAX     1500  /* 1.50× */
 #define FC_MOTOR_SCALE_UNITY   1000
-#define FC_MOTOR_SCALE_M4_DEFAULT  600  /* 0.60× */
 
 typedef struct {
     bool uart_ready;
     bool fc_connected;
     bool fc_armed;
     bool motor_test_enabled;
-    bool flight_enabled;      // STABILIZE RC-override session authorized
+    bool flight_enabled;      // manual STABILIZE RC-override session authorized
+    bool auto_enabled;        // autonomous RC-override session (mutex with flight_enabled)
     bool msp_arming_allowed;  // web JSON compat (= motor-test allowed)
     bool motors_allowed;
     char fc_variant[5];       // "AP" when ArduPilot heartbeat seen
@@ -69,12 +69,8 @@ typedef struct {
     uint16_t motor_scale[FC_MOTOR_COUNT];  // permille scales (1000 = unity)
     uint16_t motor_out[FC_MOTOR_COUNT];    // live SERVO_OUTPUT_RAW (mixer→ESC)
     uint16_t esc_rpm[FC_MOTOR_COUNT];      // live eRPM (0 if telem stale/missing)
+    uint16_t esc_count[FC_MOTOR_COUNT];    // ESC telem RX counters from FC (diag)
     bool esc_telem_valid;                  // true only if ESC telem packet <1 s old
-    // Calibration samples tagged with the logical cmd used when captured.
-    // Cleared when live telem expires and on stop/revoke/disarm/link-loss.
-    uint16_t rpm_sample_rpm[FC_MOTOR_COUNT];
-    uint16_t rpm_sample_logical[FC_MOTOR_COUNT];
-    bool rpm_sample_valid[FC_MOTOR_COUNT];
     uint16_t rc_thr_pwm;                   // RC collective we are sending
     uint16_t throttle_pct;    // 0–1000 commanded pilot throttle (0.1% units)
     float roll_deg;
@@ -93,9 +89,12 @@ bool fc_command_centre_set_motors(const uint16_t motors[FC_MOTOR_COUNT]);
 bool fc_command_centre_set_motor_scales(const uint16_t scales[FC_MOTOR_COUNT]);
 bool fc_command_centre_stop_motors(void);
 
-// Stabilized flight (STABILIZE + RC_CHANNELS_OVERRIDE). Mutual exclusion with motor test.
+// Stabilized flight (STABILIZE + RC_CHANNELS_OVERRIDE). Mutual exclusion with motor test / AUTO.
 bool fc_command_centre_set_flight(bool enable);
-// pct: 0–1000 in 0.1% units (1000 = 100%).
+// Autonomous session owns RC_CHANNELS_OVERRIDE. Mutual exclusion with manual flight / motor test.
+bool fc_command_centre_set_auto(bool enable);
+bool fc_command_centre_auto_enabled(void);
+// pct: 0–1000 in 0.1% units (1000 = 100%). Manual flight only.
 bool fc_command_centre_set_throttle(uint16_t pct);
 bool fc_command_centre_arm(bool arm);
 

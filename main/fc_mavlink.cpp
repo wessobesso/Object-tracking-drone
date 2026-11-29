@@ -12,18 +12,24 @@
 static const char *TAG = "fc_mav";
 
 static constexpr uart_port_t kUartPort = UART_NUM_1;
-static constexpr size_t kUartBufSize = 1024;
+static constexpr size_t kUartBufSize = 4096;
 static constexpr size_t kMaxPayload = 255;
 static constexpr uint8_t kMavlinkStxV2 = 0xFD;
 
 // CRC_EXTRA values from common.xml / ardupilotmega.xml
 static constexpr uint8_t kCrcExtraHeartbeat = 50;
+static constexpr uint8_t kCrcExtraSysStatus = 124;
 static constexpr uint8_t kCrcExtraSetMode = 89;
+static constexpr uint8_t kCrcExtraScaledImu = 170;
 static constexpr uint8_t kCrcExtraAttitude = 39;
+static constexpr uint8_t kCrcExtraLocalPositionNed = 185;
 static constexpr uint8_t kCrcExtraServoOutputRaw = 222;
+static constexpr uint8_t kCrcExtraVfrHud = 20;
 static constexpr uint8_t kCrcExtraRcOverride = 124;
 static constexpr uint8_t kCrcExtraCommandLong = 152;
 static constexpr uint8_t kCrcExtraCommandAck = 143;
+static constexpr uint8_t kCrcExtraEkfStatusReport = 71;
+static constexpr uint8_t kCrcExtraExtendedSysState = 130;
 static constexpr uint8_t kCrcExtraStatustext = 83;
 static constexpr uint8_t kCrcExtraEscTelemetry1To4 = 144;
 
@@ -40,6 +46,13 @@ static bool s_ack_valid = false;
 
 static fc_mav_attitude_t s_att = {};
 static bool s_att_valid = false;
+
+static fc_mav_scaled_imu_t s_imu = {};
+static fc_mav_vfr_hud_t s_vfr = {};
+static fc_mav_local_position_ned_t s_lpos = {};
+static fc_mav_ekf_status_t s_ekf = {};
+static fc_mav_extended_sys_state_t s_ext = {};
+static fc_mav_sys_status_t s_sys = {};
 
 static fc_mav_servo_output_t s_servo = {};
 
@@ -93,6 +106,10 @@ static uint16_t get_u16_le(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
+static int16_t get_i16_le(const uint8_t *p) {
+    return (int16_t)get_u16_le(p);
+}
+
 static uint32_t get_u32_le(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -143,12 +160,18 @@ static bool send_mavlink2(uint32_t msgid, const uint8_t *payload, uint8_t payloa
 static uint8_t crc_extra_for(uint32_t msgid) {
     switch (msgid) {
         case MAVLINK_MSG_ID_HEARTBEAT: return kCrcExtraHeartbeat;
+        case MAVLINK_MSG_ID_SYS_STATUS: return kCrcExtraSysStatus;
         case MAVLINK_MSG_ID_SET_MODE: return kCrcExtraSetMode;
+        case MAVLINK_MSG_ID_SCALED_IMU: return kCrcExtraScaledImu;
         case MAVLINK_MSG_ID_ATTITUDE: return kCrcExtraAttitude;
+        case MAVLINK_MSG_ID_LOCAL_POSITION_NED: return kCrcExtraLocalPositionNed;
         case MAVLINK_MSG_ID_SERVO_OUTPUT_RAW: return kCrcExtraServoOutputRaw;
+        case MAVLINK_MSG_ID_VFR_HUD: return kCrcExtraVfrHud;
         case MAVLINK_MSG_ID_RC_CHANNELS_OVERRIDE: return kCrcExtraRcOverride;
         case MAVLINK_MSG_ID_COMMAND_LONG: return kCrcExtraCommandLong;
         case MAVLINK_MSG_ID_COMMAND_ACK: return kCrcExtraCommandAck;
+        case MAVLINK_MSG_ID_EKF_STATUS_REPORT: return kCrcExtraEkfStatusReport;
+        case MAVLINK_MSG_ID_EXTENDED_SYS_STATE: return kCrcExtraExtendedSysState;
         case MAVLINK_MSG_ID_STATUSTEXT: return kCrcExtraStatustext;
         case MAVLINK_MSG_ID_ESC_TELEMETRY_1_TO_4: return kCrcExtraEscTelemetry1To4;
         default: return 0;
@@ -179,23 +202,109 @@ static void handle_payload(uint32_t msgid, const uint8_t *payload, uint8_t len) 
         s_att.roll_rad = get_f32_le(payload + 4);
         s_att.pitch_rad = get_f32_le(payload + 8);
         s_att.yaw_rad = get_f32_le(payload + 12);
+        s_att.rates_valid = false;
+        if (len >= 28) {
+            // Official ATTITUDE length is 28: angles + rollspeed/pitchspeed/yawspeed.
+            s_att.rollspeed_rad_s = get_f32_le(payload + 16);
+            s_att.pitchspeed_rad_s = get_f32_le(payload + 20);
+            s_att.yawspeed_rad_s = get_f32_le(payload + 24);
+            s_att.rates_valid = true;
+        }
         s_att_valid = true;
-    } else if (msgid == MAVLINK_MSG_ID_SERVO_OUTPUT_RAW && len >= 21) {
-        // time_usec u64 at 0; servo1..8 u16 at offset 8
+    } else if (msgid == MAVLINK_MSG_ID_SCALED_IMU && len >= 22) {
+        s_imu.time_boot_ms = get_u32_le(payload);
+        s_imu.xacc_mG = get_i16_le(payload + 4);
+        s_imu.yacc_mG = get_i16_le(payload + 6);
+        s_imu.zacc_mG = get_i16_le(payload + 8);
+        s_imu.xgyro_mrad_s = get_i16_le(payload + 10);
+        s_imu.ygyro_mrad_s = get_i16_le(payload + 12);
+        s_imu.zgyro_mrad_s = get_i16_le(payload + 14);
+        s_imu.last_ms = now_ms();
+        s_imu.valid = true;
+    } else if (msgid == MAVLINK_MSG_ID_VFR_HUD && len >= 20) {
+        s_vfr.airspeed_m_s = get_f32_le(payload + 0);
+        s_vfr.groundspeed_m_s = get_f32_le(payload + 4);
+        s_vfr.heading_deg = get_i16_le(payload + 8);
+        s_vfr.throttle_pct = get_u16_le(payload + 10);
+        s_vfr.alt_m = get_f32_le(payload + 12);
+        s_vfr.climb_m_s = get_f32_le(payload + 16);
+        s_vfr.last_ms = now_ms();
+        s_vfr.valid = true;
+    } else if (msgid == MAVLINK_MSG_ID_LOCAL_POSITION_NED && len >= 28) {
+        // time_boot_ms, x, y, z, vx, vy, vz (NED meters / m/s)
+        s_lpos.time_boot_ms = get_u32_le(payload + 0);
+        s_lpos.x_m = get_f32_le(payload + 4);
+        s_lpos.y_m = get_f32_le(payload + 8);
+        s_lpos.z_m = get_f32_le(payload + 12);
+        s_lpos.vx_m_s = get_f32_le(payload + 16);
+        s_lpos.vy_m_s = get_f32_le(payload + 20);
+        s_lpos.vz_m_s = get_f32_le(payload + 24);
+        s_lpos.last_ms = now_ms();
+        s_lpos.valid = true;
+    } else if (msgid == MAVLINK_MSG_ID_EKF_STATUS_REPORT && len >= 22) {
+        // MAVLink2 size-sort: 5× float then flags u16 (+ optional airspeed_variance).
+        s_ekf.velocity_variance = get_f32_le(payload + 0);
+        s_ekf.pos_horiz_variance = get_f32_le(payload + 4);
+        s_ekf.pos_vert_variance = get_f32_le(payload + 8);
+        s_ekf.compass_variance = get_f32_le(payload + 12);
+        s_ekf.terrain_alt_variance = get_f32_le(payload + 16);
+        s_ekf.flags = get_u16_le(payload + 20);
+        s_ekf.last_ms = now_ms();
+        s_ekf.valid = true;
+    } else if (msgid == MAVLINK_MSG_ID_EXTENDED_SYS_STATE && len >= 2) {
+        s_ext.vtol_state = payload[0];
+        s_ext.landed_state = payload[1];
+        s_ext.last_ms = now_ms();
+        s_ext.valid = true;
+    } else if (msgid == MAVLINK_MSG_ID_SYS_STATUS && len >= 19) {
+        s_sys.sensors_present = get_u32_le(payload + 0);
+        s_sys.sensors_enabled = get_u32_le(payload + 4);
+        s_sys.sensors_health = get_u32_le(payload + 8);
+        s_sys.load_pct = get_u16_le(payload + 12);
+        s_sys.voltage_battery_mV = get_u16_le(payload + 14);
+        s_sys.current_battery_cA = get_i16_le(payload + 16);
+        s_sys.battery_remaining = (int8_t)payload[18];
+        s_sys.last_ms = now_ms();
+        s_sys.valid = true;
+    } else if (msgid == MAVLINK_MSG_ID_SERVO_OUTPUT_RAW) {
+        // MAVLink wire (size-sorted): time_usec u32 @0, servo1..8 u16 @4..18,
+        // port u8 @20, servo9..16 extensions @21+. MAVLink2 truncates trailing
+        // zero bytes, so a quad with only SERVO1–4 live is often len==12.
+        // Need time_usec + servo1..4 (offsets 0..11) before accepting.
+        if (len < 12) {
+            return;
+        }
+        // Clear so omitted trailing channels are not treated as live outputs.
         for (int i = 0; i < 8; ++i) {
-            s_servo.servo[i] = get_u16_le(payload + 8 + i * 2);
+            s_servo.servo[i] = 0;
+        }
+        // servo1..4 at offsets 4,6,8,10 → motor_out[0..3]
+        for (int i = 0; i < 4; ++i) {
+            s_servo.servo[i] = get_u16_le(payload + 4 + i * 2);
+        }
+        // servo5..8 at 12,14,16,18 — only if both bytes are present in len.
+        for (int i = 4; i < 8; ++i) {
+            const uint8_t off = (uint8_t)(4 + i * 2);
+            if ((uint8_t)(off + 1) >= len) {
+                break;
+            }
+            s_servo.servo[i] = get_u16_le(payload + off);
         }
         s_servo.valid = true;
     } else if (msgid == MAVLINK_MSG_ID_ESC_TELEMETRY_1_TO_4) {
-        // MAVLink2 truncates trailing zero bytes. Official LEN=44, but wire length
-        // is often 32–40 when temperature/count are zero. Zero-pad then parse.
+        // MAVLink2 size-sorted wire (CRC_EXTRA 144):
+        //   voltage[4] @0, current[4] @8, totalcurrent[4] @16,
+        //   rpm[4] @24, count[4] @32, temperature[4] @40  (LEN=44)
+        // Trailing zero bytes are truncated — zero-pad before indexing.
+        // Index i = AP ESC (i+1) = servo/motor output channel i (SERVO1..4),
+        // not DO_MOTOR_TEST testing_order.
         s_esc_diag.rx_frames++;
         s_esc_diag.last_payload_len = len;
         s_esc_diag.last_rx_ms = now_ms();
         if (len < 26) {
-            // Need at least voltage[0].. through rpm[0] (offset 24..25).
+            // Need voltage[..] + current[..] + totalcurrent[..] + rpm[0].
             s_esc_diag.rx_short++;
-            ESP_LOGW(TAG, "ESC_TELEM short len=%u (need >=26 for rpm)", (unsigned)len);
+            ESP_LOGD(TAG, "ESC_TELEM short len=%u (need >=26 for rpm0)", (unsigned)len);
             return;
         }
         uint8_t full[44] = {};
@@ -204,18 +313,30 @@ static void handle_payload(uint32_t msgid, const uint8_t *payload, uint8_t len) 
         for (int i = 0; i < 4; ++i) {
             s_esc.voltage_cV[i] = get_u16_le(full + i * 2);
             s_esc.current_cA[i] = get_u16_le(full + 8 + i * 2);
+            // rpm[i] at 24+2i — present only if wire len covers both bytes;
+            // zero-pad already cleared absent trailing ESCs (true FC zeros).
             s_esc.rpm[i] = get_u16_le(full + 24 + i * 2);
+            s_esc.count[i] = (len >= (uint8_t)(34 + i * 2))
+                                 ? get_u16_le(full + 32 + i * 2)
+                                 : 0;
             s_esc_diag.last_rpm[i] = s_esc.rpm[i];
+            s_esc_diag.last_count[i] = s_esc.count[i];
         }
         s_esc.valid = true;
         s_esc.last_ms = now_ms();
         s_esc_diag.rx_accepted++;
-        ESP_LOGI(TAG, "ESC_TELEM len=%u rpm=%u/%u/%u/%u V=%u/%u/%u/%u",
-                 (unsigned)len,
-                 (unsigned)s_esc.rpm[0], (unsigned)s_esc.rpm[1],
-                 (unsigned)s_esc.rpm[2], (unsigned)s_esc.rpm[3],
-                 (unsigned)s_esc.voltage_cV[0], (unsigned)s_esc.voltage_cV[1],
-                 (unsigned)s_esc.voltage_cV[2], (unsigned)s_esc.voltage_cV[3]);
+        // Rate-limit: high-rate INFO logging stalls WiFi/HTTP (Link: NetworkError).
+        const uint32_t tlog = now_ms();
+        if ((tlog - s_esc_diag_last_log_ms) >= 1000u) {
+            s_esc_diag_last_log_ms = tlog;
+            ESP_LOGI(TAG,
+                     "ESC_TELEM len=%u rpm=%u/%u/%u/%u count=%u/%u/%u/%u",
+                     (unsigned)len,
+                     (unsigned)s_esc.rpm[0], (unsigned)s_esc.rpm[1],
+                     (unsigned)s_esc.rpm[2], (unsigned)s_esc.rpm[3],
+                     (unsigned)s_esc.count[0], (unsigned)s_esc.count[1],
+                     (unsigned)s_esc.count[2], (unsigned)s_esc.count[3]);
+        }
     } else if (msgid == MAVLINK_MSG_ID_STATUSTEXT && len >= 51) {
         const char *text = (const char *)(payload + 1);
         size_t n = 0;
@@ -277,7 +398,8 @@ static void parse_rx_buffer() {
         }
     }
 
-    if (s_rx_len > kUartBufSize / 2) {
+    // Only hard-reset if nearly full (was /2 — dropped long ESC frames under load).
+    if (s_rx_len > (kUartBufSize * 3) / 4) {
         s_rx_len = 0;
     }
 }
@@ -456,6 +578,21 @@ bool fc_mavlink_set_mode_stabilize(void) {
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
+bool fc_mavlink_set_mode_loiter(void) {
+    // Native GPS/EKF position-hold mode. RC1/RC2 are velocity sticks (neutral = hold).
+    uint8_t p[6] = {};
+    p[0] = FC_MAV_FC_SYSID;
+    p[1] = MAV_MODE_FLAG_CUSTOM_MODE_ENABLED;
+    put_u32_le(p + 2, COPTER_MODE_LOITER);
+    (void)send_mavlink2(MAVLINK_MSG_ID_SET_MODE, p, 6, kCrcExtraSetMode);
+
+    return fc_mavlink_send_command_long(
+        MAV_CMD_DO_SET_MODE,
+        (float)MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+        (float)COPTER_MODE_LOITER,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
 bool fc_mavlink_arm(bool arm) {
     return fc_mavlink_send_command_long(
         MAV_CMD_COMPONENT_ARM_DISARM,
@@ -500,6 +637,54 @@ bool fc_mavlink_request_esc_telemetry(uint32_t interval_us) {
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
+bool fc_mavlink_request_scaled_imu(uint32_t interval_us) {
+    return fc_mavlink_send_command_long(
+        MAV_CMD_SET_MESSAGE_INTERVAL,
+        (float)MAVLINK_MSG_ID_SCALED_IMU,
+        (float)interval_us,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+bool fc_mavlink_request_vfr_hud(uint32_t interval_us) {
+    return fc_mavlink_send_command_long(
+        MAV_CMD_SET_MESSAGE_INTERVAL,
+        (float)MAVLINK_MSG_ID_VFR_HUD,
+        (float)interval_us,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+bool fc_mavlink_request_extended_sys_state(uint32_t interval_us) {
+    return fc_mavlink_send_command_long(
+        MAV_CMD_SET_MESSAGE_INTERVAL,
+        (float)MAVLINK_MSG_ID_EXTENDED_SYS_STATE,
+        (float)interval_us,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+bool fc_mavlink_request_sys_status(uint32_t interval_us) {
+    return fc_mavlink_send_command_long(
+        MAV_CMD_SET_MESSAGE_INTERVAL,
+        (float)MAVLINK_MSG_ID_SYS_STATUS,
+        (float)interval_us,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+bool fc_mavlink_request_local_position_ned(uint32_t interval_us) {
+    return fc_mavlink_send_command_long(
+        MAV_CMD_SET_MESSAGE_INTERVAL,
+        (float)MAVLINK_MSG_ID_LOCAL_POSITION_NED,
+        (float)interval_us,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+bool fc_mavlink_request_ekf_status_report(uint32_t interval_us) {
+    return fc_mavlink_send_command_long(
+        MAV_CMD_SET_MESSAGE_INTERVAL,
+        (float)MAVLINK_MSG_ID_EKF_STATUS_REPORT,
+        (float)interval_us,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
 bool fc_mavlink_get_heartbeat(fc_mav_heartbeat_t *out) {
     if (!out || !s_hb_valid) {
         return false;
@@ -521,6 +706,78 @@ bool fc_mavlink_get_attitude(fc_mav_attitude_t *out) {
         return false;
     }
     *out = s_att;
+    return true;
+}
+
+bool fc_mavlink_get_scaled_imu(fc_mav_scaled_imu_t *out) {
+    if (!out || !s_imu.valid) {
+        return false;
+    }
+    if ((now_ms() - s_imu.last_ms) > 500u) {
+        s_imu.valid = false;
+        return false;
+    }
+    *out = s_imu;
+    return true;
+}
+
+bool fc_mavlink_get_vfr_hud(fc_mav_vfr_hud_t *out) {
+    if (!out || !s_vfr.valid) {
+        return false;
+    }
+    if ((now_ms() - s_vfr.last_ms) > 1000u) {
+        s_vfr.valid = false;
+        return false;
+    }
+    *out = s_vfr;
+    return true;
+}
+
+bool fc_mavlink_get_local_position_ned(fc_mav_local_position_ned_t *out) {
+    if (!out || !s_lpos.valid) {
+        return false;
+    }
+    if ((now_ms() - s_lpos.last_ms) > 500u) {
+        s_lpos.valid = false;
+        return false;
+    }
+    *out = s_lpos;
+    return true;
+}
+
+bool fc_mavlink_get_ekf_status(fc_mav_ekf_status_t *out) {
+    if (!out || !s_ekf.valid) {
+        return false;
+    }
+    if ((now_ms() - s_ekf.last_ms) > 2000u) {
+        s_ekf.valid = false;
+        return false;
+    }
+    *out = s_ekf;
+    return true;
+}
+
+bool fc_mavlink_get_extended_sys_state(fc_mav_extended_sys_state_t *out) {
+    if (!out || !s_ext.valid) {
+        return false;
+    }
+    if ((now_ms() - s_ext.last_ms) > 2000u) {
+        s_ext.valid = false;
+        return false;
+    }
+    *out = s_ext;
+    return true;
+}
+
+bool fc_mavlink_get_sys_status(fc_mav_sys_status_t *out) {
+    if (!out || !s_sys.valid) {
+        return false;
+    }
+    if ((now_ms() - s_sys.last_ms) > 2000u) {
+        s_sys.valid = false;
+        return false;
+    }
+    *out = s_sys;
     return true;
 }
 
@@ -558,6 +815,7 @@ void fc_mavlink_invalidate_esc_telemetry(void) {
         s_esc.rpm[i] = 0;
         s_esc.voltage_cV[i] = 0;
         s_esc.current_cA[i] = 0;
+        s_esc.count[i] = 0;
     }
 }
 

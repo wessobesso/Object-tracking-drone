@@ -135,6 +135,10 @@ void custom_detection_get_centers(camera_center_point_t *green,
                                   camera_center_point_t *laser);
 void custom_detection_process(const uint16_t *pixels, int width, int height,
                               camera_detection_summary_t *summary);
+// Latest detection summary for autonomous control (sample 200x148 coords).
+// Returns false if no frame has been processed yet. age_ms/seq optional.
+bool custom_detection_get_last_summary(camera_detection_summary_t *out,
+                                       uint32_t *age_ms, uint32_t *frame_seq);
 // Copies the most recent stage times (detection-task only).
 void custom_detection_last_stage_times(custom_detection_stage_times_t *out);
 // Returns AE stats fused into the last custom_detection_process() sample pass.

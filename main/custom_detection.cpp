@@ -8,6 +8,8 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 namespace {
 constexpr char TAG[] = "GreenDetect";
@@ -38,6 +40,11 @@ camera_center_point_t green_center = {};
 camera_center_point_t laser_center = {};
 camera_scene_stats_t fused_stats = {};
 camera_banding_stats_t banding_stats = {};
+camera_detection_summary_t g_last_summary = {};
+uint32_t g_last_summary_ms = 0;
+uint32_t g_last_summary_seq = 0;
+bool g_last_summary_valid = false;
+SemaphoreHandle_t g_summary_mtx = nullptr;
 // CIF/2 sample is 148 rows; keep a small fixed buffer for row means.
 constexpr int kMaxSampleRows = 160;
 uint8_t row_mean_v[kMaxSampleRows] = {};
@@ -537,6 +544,9 @@ extern "C" bool custom_detection_init(int width, int height)
         ESP_LOGE(TAG, "Invalid detector dimensions %dx%d", width, height);
         return false;
     }
+    if (!g_summary_mtx) {
+        g_summary_mtx = xSemaphoreCreateMutex();
+    }
 
     source_width = width;
     source_height = height;
@@ -869,6 +879,25 @@ extern "C" void custom_detection_process(const uint16_t *pixels, int width, int 
     laser_center.x = result.laser.found ? result.laser.center.x : 0;
     laser_center.y = result.laser.found ? result.laser.center.y : 0;
     laser_center.found = result.laser.found;
+    if (summary) {
+        // H6: publish a consistent snapshot under mutex for AUTO consumers.
+        if (!g_summary_mtx) {
+            g_summary_mtx = xSemaphoreCreateMutex();
+        }
+        if (g_summary_mtx &&
+            xSemaphoreTake(g_summary_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+            g_last_summary = *summary;
+            g_last_summary_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+            g_last_summary_seq++;
+            g_last_summary_valid = true;
+            xSemaphoreGive(g_summary_mtx);
+        } else {
+            g_last_summary = *summary;
+            g_last_summary_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+            g_last_summary_seq++;
+            g_last_summary_valid = true;
+        }
+    }
     if ((++frame_number % 30u) != 0u) return;
 
     if (result.green.found) {
@@ -939,6 +968,39 @@ extern "C" void custom_detection_get_centers(camera_center_point_t *green,
 {
     if (green) *green = green_center;
     if (laser) *laser = laser_center;
+}
+
+extern "C" bool custom_detection_get_last_summary(camera_detection_summary_t *out,
+                                                  uint32_t *age_ms,
+                                                  uint32_t *frame_seq)
+{
+    if (!out) {
+        return false;
+    }
+    if (!g_summary_mtx) {
+        g_summary_mtx = xSemaphoreCreateMutex();
+    }
+    if (g_summary_mtx &&
+        xSemaphoreTake(g_summary_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (!g_last_summary_valid) {
+            xSemaphoreGive(g_summary_mtx);
+            return false;
+        }
+        *out = g_last_summary;
+        const uint32_t stamp = g_last_summary_ms;
+        const uint32_t seq = g_last_summary_seq;
+        xSemaphoreGive(g_summary_mtx);
+        if (age_ms) {
+            const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000ULL);
+            *age_ms = now - stamp;
+        }
+        if (frame_seq) {
+            *frame_seq = seq;
+        }
+        return true;
+    }
+    // Lock timeout: refuse rather than return a torn snapshot to flight control.
+    return false;
 }
 
 extern "C" void custom_detection_scene_stats(camera_scene_stats_t *stats)
