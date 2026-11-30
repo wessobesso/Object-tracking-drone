@@ -1,0 +1,9 @@
+
+
+# Load bootloader symbols
+set confirm off
+    add-symbol-file C:/Users/wessobesso/Documents/Projects/MTE project/GreenLaserDetection/build_detect_prompt/bootloader/bootloader.elf
+set confirm on
+
+# Load application symbols
+file C:/Users/wessobesso/Documents/Projects/MTE project/GreenLaserDetection/build_detect_prompt/object_tracking.elf

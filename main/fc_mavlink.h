@@ -68,6 +68,7 @@ extern "C" {
 // ArduCopter custom_mode values (flightmode.h)
 #define COPTER_MODE_STABILIZE  0
 #define COPTER_MODE_LOITER     5
+#define COPTER_MODE_LAND       9
 
 #define FC_MAV_GCS_SYSID   255
 #define FC_MAV_GCS_COMPID  190
@@ -224,6 +225,7 @@ bool fc_mavlink_rc_override(uint16_t roll, uint16_t pitch,
 
 bool fc_mavlink_set_mode_stabilize(void);
 bool fc_mavlink_set_mode_loiter(void);
+bool fc_mavlink_set_mode_land(void);
 bool fc_mavlink_arm(bool arm);
 bool fc_mavlink_disarm(void);
 // MAV_CMD_COMPONENT_ARM_DISARM param2=21196 — force disarm even if airborne (motors cut).

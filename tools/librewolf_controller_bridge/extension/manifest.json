@@ -1,0 +1,31 @@
+{
+  "manifest_version": 2,
+  "name": "GreenLaserDetection Taranis Bridge",
+  "version": "1.0.0",
+  "description": "One-click local USB FrSky Taranis controller bridge for http://192.168.4.1/ (manual-first STABILIZE indoor tracking).",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "taranis-bridge@greenlaserdetection.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://192.168.4.1/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

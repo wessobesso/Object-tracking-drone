@@ -593,6 +593,21 @@ bool fc_mavlink_set_mode_loiter(void) {
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
+bool fc_mavlink_set_mode_land(void) {
+    // Request ArduCopter LAND mode (custom_mode = 9) without disarming in flight.
+    uint8_t p[6] = {};
+    p[0] = FC_MAV_FC_SYSID;
+    p[1] = MAV_MODE_FLAG_CUSTOM_MODE_ENABLED;
+    put_u32_le(p + 2, COPTER_MODE_LAND);
+    (void)send_mavlink2(MAVLINK_MSG_ID_SET_MODE, p, 6, kCrcExtraSetMode);
+
+    return fc_mavlink_send_command_long(
+        MAV_CMD_DO_SET_MODE,
+        (float)MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+        (float)COPTER_MODE_LAND,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
 bool fc_mavlink_arm(bool arm) {
     return fc_mavlink_send_command_long(
         MAV_CMD_COMPONENT_ARM_DISARM,

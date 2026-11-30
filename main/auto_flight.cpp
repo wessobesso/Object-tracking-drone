@@ -24,26 +24,17 @@ constexpr float kDesX = kImgW * 0.5f;          // image centre X
 constexpr float kDesY = kImgH * 0.5f;          // image centre Y
 constexpr float kPixelDeadband = 4.0f;
 
-// --- Height ---
-constexpr float kInitialHoverCm = 25.0f;       // IMU-guided initial ascent target
-constexpr float kInitialHoverTolCm = 3.0f;      // target approach tolerance only; no height-ceiling landing
-constexpr float kHeightDesCm = 35.0f;          // 350 mm (laser phase)
+// --- Laser height (400 mm setpoint) ---
+constexpr float kHeightDesCm = 40.0f;          // 400 mm
 constexpr float kHeightMinCm = 5.0f;
 constexpr float kHeightMaxCm = 80.0f;
 constexpr float kHeightRateMaxCmPerFrame = 8.0f;
 constexpr uint32_t kDetFreshMs = 250;
 
-// --- Visual attitude (ENABLED) ---
+// --- Visual attitude (STABILIZE lean sticks) ---
 // Image: +x right, +y down (200×148 sample). Errors: ex=green_x−DesX, ey=green_y−DesY.
-// RC override AETR → ArduPilot STABILIZE (not a second attitude controller).
-// PWM map: cmd_deg / kRcStickAngleMaxDeg → ±500 µs about 1500 (ArduCopter default
-// ANGLE_MAX is typically 30° — match FC param before props-on).
-//
-// Axis signs are CONFIGURABLE for controlled bench verification. Source code does
-// not encode the physical camera-to-body mount, so signs default to +1 and must be
-// confirmed (or flipped to −1) during props-off / tethered testing:
-//   kAxisSignRollFromEx:  +1 → +ex (target right of aim) produces +roll cmd
-//   kAxisSignPitchFromEy: +1 → +ey (target below aim) produces +pitch cmd
+// RC override AETR → ArduPilot STABILIZE (FC inner-loop attitude controller).
+// PWM map: cmd_deg / kRcStickAngleMaxDeg → ±500 µs about 1500.
 constexpr bool kEnableVisualCorrections = true;
 constexpr float kAxisSignRollFromEx = 1.0f;    // flip to -1.0f if roll axis inverted
 constexpr float kAxisSignPitchFromEy = 1.0f;   // flip to -1.0f if pitch axis inverted
@@ -60,103 +51,56 @@ constexpr float kHKp = 4.0f;
 constexpr float kHKi = 0.6f;
 constexpr float kHKd = 1.5f;
 constexpr float kHILimit = 80.0f;
+constexpr uint16_t kHeightThrMaxPct = 1000;    // full 0-100% protocol/FC channel range
 
-// Throttle values are 0.1% RC-stick units. Bound the initial climb/learned
-// hover command so a missed liftoff cue cannot keep ramping toward full stick.
-constexpr uint16_t kLiftoffThrMaxPct = 700;       // 70.0% throttle-stick ceiling
-constexpr uint16_t kHeightThrMaxPct = 700;      // same 70.0% throttle-stick ceiling after laser engage
-// Smooth bounded pre-liftoff ramp (initial idle at thr_pct=0 / 1100 µs unchanged):
-//   +kLiftoffThrRampStep every kLiftoffThrRampPeriodMs → 4.0 % stick / s.
-constexpr uint16_t kLiftoffThrRampStep = 4;     // +0.4% stick per ramp event
-constexpr uint32_t kLiftoffThrRampPeriodMs = 100;
-constexpr uint16_t kLiftoffThrMinDetectPct = 50; // ≥5.0% before IMU liftoff scoring
-constexpr uint32_t kLiftoffCapConfirmMs = 1500; // abort if lift remains unconfirmed at cap
-
-/*
- * C2 — Liftoff + initial ~25 cm ascent (NO laser / NO green / NO VFR/baro):
- *
- * Vibration alone MUST NEVER declare liftoff (ground spool routinely >80 mG HP).
- *
- * While thr_pct >= kLiftoffThrMinDetectPct, evaluate each 20 Hz tick (IMU only):
- *   primary:   leaky gravity-compensated vz_est > kImuVzLiftMps (0.18 m/s)
- *   secondary: | |az|-1000 mG | > kLiftoffAzDeltaMg (180) — vib never sole cue
- * Require primary AND secondary for the same tick ("score").
- * Require kLiftoffConfirmTicks (12 ≈ 600 ms) consecutive scoring ticks.
- *
- * If EXTENDED_SYS_STATE is fresh and landed_state == ON_GROUND → do not advance
- * the confirm counter (FC still believes on ground). IN_AIR/TAKEOFF may help
- * but is never required (may lag).
- *
- * After liftoff confirm: continue extremely slow climb while integrating a
- * SHORT-HORIZON relative height from IMU vz (from liftoff). This is an estimate
- * only (accel bias / leaky integrator — NOT measured/guaranteed AGL). Cue toward
- * ≈25 cm; then HOVER_SETTLE (IMU |vz| quiet) → EXPOSURE 5 s (still no laser/green).
- * LIMITATION: ~25 cm is a short-horizon estimate cue, not a verified AGL; settle
- * uses IMU vz quiet only (drifts) — bounded thr + timeouts remain the safety net.
- * Required IMU/attitude stale → CONTROLLED_LANDING. Ambiguous / timeout:
- * kLiftoffMaxMs without reaching settle → CONTROLLED_LANDING.
- * Exposure timer starts ONLY after hover is learned; thr held at hover (NOT zero).
- */
-constexpr uint32_t kLiftoffMaxMs = 90000;       // allow very slow ramp to reach detect
-constexpr uint32_t kLiftoffConfirmTicks = 12;
-constexpr float kLiftoffAzDeltaMg = 180.0f;
-constexpr float kImuVzLeak = 0.90f;
-constexpr float kImuVzLiftMps = 0.18f;
-constexpr float kRelHMaxCm = 45.0f;             // clamp absurd relative-height drift
-constexpr float kRapidUpAccelMps2 = 5.0f;        // ~0.5 g net upward acceleration
+// --- Sustained rapid-upward-acceleration landing safeguard (tracking only) ---
+constexpr float kRapidUpAccelMps2 = 5.0f;      // ~0.5 g net upward acceleration
 constexpr uint32_t kRapidUpAccelPersistMs = 150;
-constexpr float kUpAccelFilterAlpha = 0.25f;     // attenuate vibration spikes
+constexpr float kUpAccelFilterAlpha = 0.25f;   // attenuate vibration spikes
 
-// Hover settle: learn thr when short-horizon IMU |vz| is quiet (no VFR/baro/AGL).
-constexpr uint32_t kHoverSettleMaxMs = 5000;
-constexpr uint32_t kHoverStableMs = 750;        // consecutive IMU |vz| quiet
-constexpr float kHoverVzStableMps = 0.12f;      // |imu_vz_est| quiet threshold
-
-constexpr uint32_t kExposureWaitMs = 5000;      // 5 s exposure hold (no laser/green)
-constexpr uint32_t kSensorAcquireMs = 5000;
-constexpr uint32_t kGreenRecoverMs = 20000;
+// --- Exposure & recovery timers ---
+constexpr uint32_t kExposureWaitMs = 5000;     // 5 s exposure settle interval
+constexpr uint32_t kGreenRecoverMs = 20000;    // 20 s green-loss recovery hold
 constexpr uint32_t kGreenReliableFrames = 5;
-constexpr uint32_t kGreenMissFrames = 5;        // H5: exit ACTIVE only after N misses
+constexpr uint32_t kGreenMissFrames = 5;
 constexpr uint32_t kLaserReliableFrames = 5;
 
-// Absolute attitude / rate limits plus drift vs recorded start origin.
+// --- Pilot USB controller thresholds ---
+constexpr uint32_t kPilotInputFreshMs = 400;   // browser/helper poll timeout (8 missed 20 Hz ticks)
+constexpr uint32_t kLandModeConfirmMs = 1500;  // wait for fresh FC heartbeat confirming LAND mode
+constexpr uint32_t kLandModeRetryMs = 250;     // re-send LAND mode request while unconfirmed
+constexpr uint32_t kLandedStateFreshMs = 1000; // require recent FC touchdown telemetry
+constexpr uint32_t kStabilizeModeRetryMs = 500; // retry STABILIZE only after landed + disarmed
+constexpr int kStickNeutralBandUs = 40;        // |R/P/Y - 1500| <= 40 µs = neutral
+constexpr int kPilotTakeoverStickUs = 45;      // meaningful stick move → immediate PILOT
+constexpr int kPilotTakeoverThrPct = 40;       // 4.0% throttle move → immediate PILOT
+
+// --- Attitude / rate / mode safety limits ---
 constexpr float kAttLimitDeg = 18.0f;
 constexpr float kAttErrorLimitDeg = 12.0f;
-constexpr float kOriginAttDriftDeg = 15.0f;     // sustained R/P vs start attitude ref
+constexpr float kOriginAttDriftDeg = 15.0f;    // sustained R/P vs tracking-start attitude ref
 constexpr float kOriginYawDriftDeg = 40.0f;
 constexpr uint32_t kOriginDriftPersistMs = 400;
 constexpr float kRateLimitRadS = 1.8f;
 constexpr uint32_t kInstabilityPersistMs = 300;
 constexpr uint32_t kSatPersistMs = 500;
-// ATTITUDE has no reception last_ms in fc_mavlink; verify freshness via
-// advancing FC time_boot_ms. Reject unchanged samples older than this window.
 constexpr uint32_t kAttFreshMs = 500;
-constexpr uint32_t kRequiredTelemPersistMs = 500; // sustained missing IMU → land
-constexpr uint32_t kModeRequestPeriodMs = 500;
-constexpr uint32_t kModeConfirmTimeoutMs = 3000;
-constexpr uint32_t kModeRecoveryTimeoutMs = 1500;
-/*
- * STABILIZE RC semantics (ArduCopter): RC1=roll, RC2=pitch are lean-angle sticks;
- * neutral (1500) = level attitude request (FC attitude stabilize only — NOT
- * world XY hold). +roll stick → right, +pitch stick → forward (VERIFY on bench —
- * mount/frame may require kAxisSign* flip). Visual PID maps image error → small
- * bounded lean cmds for relative object tracking, NOT world-position setpoints.
- */
+constexpr uint32_t kModeLostPersistMs = 300;
+constexpr uint32_t kHeartbeatFreshMs = 2000;
 
-// MAV_SYS_STATUS_SENSOR bits we care about for attitude health (H2).
-// Ignore GPS / flow / vision / terrain / etc.
+// MAV_SYS_STATUS_SENSOR bits for attitude health (ignore GPS/flow/vision).
 constexpr uint32_t kSysHealthWatchMask =
     (1u << 0) |   // 3D_GYRO
     (1u << 1) |   // 3D_ACCEL
     (1u << 10) |  // ANGULAR_RATE_CONTROL
     (1u << 11) |  // ATTITUDE_STABILIZATION
     (1u << 19);   // AHRS
-// Landing if (enabled & watch & ~health) nonzero for persist time.
 
+// --- Controlled landing ---
 constexpr uint16_t kLandThrStepPerTick = 4;
 constexpr float kLandHeightNearCm = 6.0f;
 constexpr uint32_t kTouchdownHoldMs = 800;
-constexpr uint32_t kLandedStatePersistMs = 500; // H3
+constexpr uint32_t kLandedStatePersistMs = 500;
 constexpr uint32_t kLandMaxMs = 15000;
 
 constexpr float kRadToDeg = 57.2957795f;
@@ -171,18 +115,28 @@ struct Pid {
 
 struct State {
     auto_flight_state_t state;
+    auto_control_owner_t owner;
     bool session_active;
     bool emergency_latched;
     bool link_loss_latched;
     bool streaming;
-    bool imu_liftoff;
+    bool fc_mode_stabilize;
     bool visual_axis_warning_logged;
-    bool hover_settling;
 
     uint16_t roll_pwm;
     uint16_t pitch_pwm;
     uint16_t yaw_pwm;
     uint16_t thr_pct;
+
+    // Pilot USB controller state (from PC browser via /api/auto/pilot)
+    bool pilot_connected;
+    bool pilot_sticks_neutral;
+    uint16_t pilot_roll_pwm;
+    uint16_t pilot_pitch_pwm;
+    uint16_t pilot_yaw_pwm;
+    uint16_t pilot_thr_pct;
+    uint32_t pilot_last_rx_ms;
+    uint16_t tracking_entry_thr_pct;
 
     float hover_thr_pct;
     float height_filt_cm;
@@ -194,37 +148,35 @@ struct State {
     float roll_cmd_deg;
     float pitch_cmd_deg;
 
-    float imu_vz_est;
-    float imu_up_accel_lp;
-    bool imu_up_accel_lp_init;
-    float ax_lp, ay_lp, az_lp;
-    bool accel_lp_init;
-
-    // Attitude reference recorded at Start (STABILIZE — no world XY origin).
+    // Attitude reference recorded at START OBJECT TRACKING (not world XY).
     bool origin_att_valid;
     float origin_roll_deg;
     float origin_pitch_deg;
     float origin_yaw_deg;
     uint32_t origin_drift_ms;
+    uint32_t mode_lost_ms;
 
-    // ATTITUDE freshness watch: FC time_boot_ms must advance (reject stale repeats).
+    // ATTITUDE freshness watch via advancing FC time_boot_ms.
     bool att_watch_init;
     uint32_t att_boot_ms;
     uint32_t att_change_wall_ms;
-    uint32_t imu_stale_ms;
 
-    // Short-horizon relative height from liftoff (IMU vz∫dt). Estimate only.
-    bool rel_h_active;
-    float rel_h_cm;
+    // Sustained rapid-upward-acceleration safeguard (active in tracking only).
+    float imu_up_accel_lp;
+    bool imu_up_accel_lp_init;
+    uint32_t rapid_up_accel_ms;
+
+    // Armed pilot-controller link-loss LAND failsafe confirmation & fallback.
+    bool land_failsafe_pending;
+    bool land_failsafe_confirmed;
+    bool land_failsafe_fallback;
+    uint32_t land_failsafe_start_ms;
+    uint32_t land_failsafe_last_tx_ms;
+    uint32_t link_loss_ground_ms;
+    uint32_t link_loss_stabilize_last_tx_ms;
+    bool link_loss_stabilize_restored;
 
     uint32_t state_enter_ms;
-    uint32_t mode_confirm_start_ms;
-    uint32_t mode_request_ms;
-    uint32_t mode_lost_ms;
-    uint32_t liftoff_detect_ms;
-    uint32_t liftoff_ramp_ms;       // last thr ramp event during IMU ascent
-    uint32_t liftoff_cap_ms;
-    uint32_t rapid_up_accel_ms;
     uint32_t exposure_start_ms;
     uint32_t instability_ms;
     uint32_t sat_ms;
@@ -233,15 +185,10 @@ struct State {
     uint32_t green_ok_streak;
     uint32_t green_miss_streak;
     uint32_t laser_ok_streak;
-    uint32_t liftoff_score_streak;
-    uint32_t hover_stable_ms;       // consecutive IMU |vz| quiet while settling
-    bool hover_learned;
     uint32_t last_seen_frame_seq;
     uint32_t last_seen_frame_ms;
     uint32_t disarm_sent_ms;
     bool disarm_sent;
-    uint32_t arm_sent_ms;
-    bool arm_sent;
 
     Pid pid_roll;
     Pid pid_pitch;
@@ -253,8 +200,8 @@ struct State {
     char status[96];
 };
 
-State g = {};
 SemaphoreHandle_t g_mtx = nullptr;
+State g = {};
 
 uint32_t now_ms()
 {
@@ -312,7 +259,6 @@ uint16_t clamp_u16(int v, int lo, int hi)
 
 uint16_t angle_deg_to_pwm(float deg)
 {
-    // Map commanded attitude degrees to RC stick using kRcStickAngleMaxDeg full-scale.
     const float frac = clampf(deg / kRcStickAngleMaxDeg, -1.0f, 1.0f);
     return clamp_u16((int)lroundf(1500.0f + frac * 500.0f), 1000, 2000);
 }
@@ -322,24 +268,11 @@ void set_status(const char *msg)
     snprintf(g.status, sizeof(g.status), "%s", msg ? msg : "");
 }
 
-bool fc_mode_is_stabilize(const fc_command_status_t &st)
-{
-    return st.fc_connected && strcmp(st.flight_mode, "STABILIZE") == 0;
-}
-
-void request_stabilize_if_due(uint32_t t_ms)
-{
-    if (!g.mode_request_ms ||
-        (uint32_t)(t_ms - g.mode_request_ms) >= kModeRequestPeriodMs) {
-        (void)fc_mavlink_set_mode_stabilize();
-        g.mode_request_ms = t_ms;
-    }
-}
-
 void log_transition(auto_flight_state_t from, auto_flight_state_t to, const char *why)
 {
-    ESP_LOGW(TAG, "STATE %s -> %s (%s) thr=%u R/P=%u/%u h=%.1f",
+    ESP_LOGW(TAG, "STATE %s -> %s owner=%s (%s) thr=%u R/P=%u/%u h=%.1f",
              auto_flight_state_name(from), auto_flight_state_name(to),
+             auto_flight_owner_name(g.owner),
              why ? why : "",
              (unsigned)g.thr_pct, (unsigned)g.roll_pwm, (unsigned)g.pitch_pwm,
              (double)(g.height_filt_valid ? g.height_filt_cm : -1.0f));
@@ -364,68 +297,126 @@ void clear_control_outputs()
     pid_reset(&g.pid_height);
 }
 
+bool sticks_within_band(uint16_t r, uint16_t p, uint16_t y, int band_us)
+{
+    return (abs((int)r - FC_RC_PWM_TRIM) <= band_us) &&
+           (abs((int)p - FC_RC_PWM_TRIM) <= band_us) &&
+           (abs((int)y - FC_RC_PWM_TRIM) <= band_us);
+}
+
+bool fc_reports_stabilize()
+{
+    fc_mav_heartbeat_t hb = {};
+    if (!fc_mavlink_get_heartbeat(&hb)) return false;
+    const uint32_t hb_ms = fc_mavlink_last_heartbeat_ms();
+    if (!hb_ms || (now_ms() - hb_ms) >= kHeartbeatFreshMs) return false;
+    return (hb.autopilot == MAV_AUTOPILOT_ARDUPILOTMEGA) &&
+           (hb.custom_mode == COPTER_MODE_STABILIZE);
+}
+
+bool fc_is_armed()
+{
+    fc_mav_heartbeat_t hb = {};
+    if (!fc_mavlink_get_heartbeat(&hb)) return false;
+    const uint32_t hb_ms = fc_mavlink_last_heartbeat_ms();
+    if (!hb_ms || (now_ms() - hb_ms) >= kHeartbeatFreshMs) return false;
+    return (hb.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) != 0;
+}
+
+bool fc_reports_disarmed()
+{
+    fc_mav_heartbeat_t hb = {};
+    if (!fc_mavlink_get_heartbeat(&hb)) return false;
+    const uint32_t hb_ms = fc_mavlink_last_heartbeat_ms();
+    if (!hb_ms || (now_ms() - hb_ms) >= kHeartbeatFreshMs) return false;
+    return (hb.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) == 0;
+}
+
+bool fc_reports_land()
+{
+    fc_mav_heartbeat_t hb = {};
+    if (!fc_mavlink_get_heartbeat(&hb)) return false;
+    const uint32_t hb_ms = fc_mavlink_last_heartbeat_ms();
+    if (!hb_ms || (now_ms() - hb_ms) >= kHeartbeatFreshMs) return false;
+    return (hb.autopilot == MAV_AUTOPILOT_ARDUPILOTMEGA) &&
+           (hb.custom_mode == COPTER_MODE_LAND);
+}
+
+bool is_tracking_state(auto_flight_state_t s)
+{
+    return s == AUTO_STATE_EXPOSURE_WAIT_5S ||
+           s == AUTO_STATE_ACTIVE_VISUAL_TRACKING ||
+           s == AUTO_STATE_TARGET_RECOVERY_20S;
+}
+
 void enter_state(auto_flight_state_t next, const char *why)
 {
     const auto_flight_state_t prev = g.state;
     if (prev == next) return;
     g.state = next;
     g.state_enter_ms = now_ms();
-    log_transition(prev, next, why);
-    set_status(why ? why : auto_flight_state_name(next));
 
-    if (next == AUTO_STATE_GENTLE_LIFTOFF_IMU) {
-        g.imu_liftoff = false;
-        g.hover_settling = false;
-        g.hover_learned = false;
-        g.hover_stable_ms = 0;
-        g.imu_vz_est = 0;
-        g.accel_lp_init = false;
-        g.liftoff_detect_ms = 0;
-        g.liftoff_ramp_ms = now_ms();
-        g.liftoff_score_streak = 0;
-        g.rel_h_active = false;
-        g.rel_h_cm = 0;
-        g.imu_stale_ms = 0;
-        g.liftoff_cap_ms = 0;
+    if (next == AUTO_STATE_PILOT_MANUAL) {
+        g.owner = AUTO_OWNER_PILOT;
+        pid_reset(&g.pid_roll);
+        pid_reset(&g.pid_pitch);
+        pid_reset(&g.pid_height);
+        g.roll_cmd_deg = 0;
+        g.pitch_cmd_deg = 0;
+        g.err_x_f = 0;
+        g.err_y_f = 0;
+        g.origin_att_valid = false;
+        g.origin_drift_ms = 0;
+        g.mode_lost_ms = 0;
+        g.instability_ms = 0;
+        g.sat_ms = 0;
         g.rapid_up_accel_ms = 0;
+        g.imu_up_accel_lp = 0.0f;
         g.imu_up_accel_lp_init = false;
-    }
-    if (next == AUTO_STATE_HOVER_SETTLE) {
-        g.hover_settling = true;
-        g.hover_learned = false;
-        g.hover_stable_ms = 0;
-        g.hover_thr_pct = 0; // not learned yet — thr held at freeze value
-    }
-    if (next == AUTO_STATE_EXPOSURE_WAIT_5S) {
+    } else if (next == AUTO_STATE_EXPOSURE_WAIT_5S) {
+        g.owner = AUTO_OWNER_TRACKING;
         g.exposure_start_ms = now_ms();
-        g.hover_settling = false;
-        if (!g.hover_learned && g.hover_thr_pct < 1.0f) {
-            // Should not happen if HOVER_SETTLE completed; refuse to invent a value.
-            ESP_LOGE(TAG, "EXPOSURE entered without learned hover — landing");
-        }
-    }
-    if (next == AUTO_STATE_ACTIVE_VISUAL_TRACKING) {
+        g.mode_lost_ms = 0;
+        g.instability_ms = 0;
+        g.sat_ms = 0;
+        g.rapid_up_accel_ms = 0;
+        g.imu_up_accel_lp = 0.0f;
+        g.imu_up_accel_lp_init = false;
+        pid_reset(&g.pid_roll);
+        pid_reset(&g.pid_pitch);
+        pid_reset(&g.pid_height);
+        neutral_attitude();
+    } else if (next == AUTO_STATE_ACTIVE_VISUAL_TRACKING) {
+        g.owner = AUTO_OWNER_TRACKING;
         pid_reset(&g.pid_roll);
         pid_reset(&g.pid_pitch);
         g.err_x_f = 0;
         g.err_y_f = 0;
-    }
-    if (next == AUTO_STATE_TARGET_RECOVERY_20S ||
-        next == AUTO_STATE_CONTROLLED_LANDING) {
+    } else if (next == AUTO_STATE_TARGET_RECOVERY_20S) {
+        g.owner = AUTO_OWNER_TRACKING;
         pid_reset(&g.pid_roll);
         pid_reset(&g.pid_pitch);
         neutral_attitude();
-    }
-    if (next == AUTO_STATE_CONTROLLED_LANDING) {
+    } else if (next == AUTO_STATE_CONTROLLED_LANDING) {
+        g.owner = AUTO_OWNER_TRACKING;
+        pid_reset(&g.pid_roll);
+        pid_reset(&g.pid_pitch);
+        neutral_attitude();
         g.touchdown_ms = 0;
         g.on_ground_ms = 0;
         g.disarm_sent = false;
         g.disarm_sent_ms = 0;
-    }
-    if (next == AUTO_STATE_IDLE || next == AUTO_STATE_DISARMED ||
-        next == AUTO_STATE_EMERGENCY_STOP || next == AUTO_STATE_LINK_LOSS_ABORT) {
+    } else if (next == AUTO_STATE_IDLE || next == AUTO_STATE_DISARMED ||
+               next == AUTO_STATE_EMERGENCY_STOP || next == AUTO_STATE_LINK_LOSS_ABORT) {
+        g.owner = AUTO_OWNER_NONE;
+        g.rapid_up_accel_ms = 0;
+        g.imu_up_accel_lp = 0.0f;
+        g.imu_up_accel_lp_init = false;
         clear_control_outputs();
     }
+
+    log_transition(prev, next, why);
+    set_status(why ? why : auto_flight_state_name(next));
 }
 
 bool laser_measurement_trusted(const camera_detection_summary_t &s, uint32_t age_ms,
@@ -455,7 +446,6 @@ bool green_measurement_trusted(const camera_detection_summary_t &s, uint32_t age
 void update_height_filter(bool trusted, float h_cm)
 {
     if (!trusted) {
-        // M1: invalidate so PID cannot reuse a stale filter.
         g.height_filt_valid = false;
         return;
     }
@@ -468,14 +458,13 @@ void update_height_filter(bool trusted, float h_cm)
     g.last_height_cm = h_cm;
 }
 
-// H1: anti-windup against actual command ceiling kHeightThrMaxPct.
 float height_pid_thr(float dt, bool enable)
 {
     if (!enable || !g.height_filt_valid) {
         pid_reset(&g.pid_height);
         return g.hover_thr_pct > 1.0f ? g.hover_thr_pct : (float)g.thr_pct;
     }
-    const float e = kHeightDesCm - g.height_filt_cm; // below target → +e → +thr
+    const float e = kHeightDesCm - g.height_filt_cm; // below 400 mm → +e → +thr
     const float raw = g.hover_thr_pct + pid_step(&g.pid_height, e, dt, true);
     const float lo = 0.0f;
     const float hi = (float)kHeightThrMaxPct;
@@ -490,9 +479,6 @@ float height_pid_thr(float dt, bool enable)
 
 void visual_pid_update(float ex, float ey, float dt, bool enable)
 {
-    // Direct green tracker → bounded STABILIZE lean sticks (neutral = level).
-    // Verify kAxisSign* on bench. Relative visual tracking — not world-pos hold.
-    // Uses existing green_x/green_y error only — no movement-progress layer.
     if (!enable || !kEnableVisualCorrections) {
         pid_reset(&g.pid_roll);
         pid_reset(&g.pid_pitch);
@@ -517,7 +503,6 @@ void visual_pid_update(float ex, float ey, float dt, bool enable)
     float pitch = kAxisSignPitchFromEy * pid_step(&g.pid_pitch, ey, dt, true);
     roll = clampf(roll, -kMaxAttCmdDeg, kMaxAttCmdDeg);
     pitch = clampf(pitch, -kMaxAttCmdDeg, kMaxAttCmdDeg);
-    // Rate-limit commanded attitude changes (bounded PID corrections).
     const float max_step = kVisCmdRateDegPerS * ((dt > 1e-4f) ? dt : 0.05f);
     roll = clampf(roll, g.roll_cmd_deg - max_step, g.roll_cmd_deg + max_step);
     pitch = clampf(pitch, g.pitch_cmd_deg - max_step, g.pitch_cmd_deg + max_step);
@@ -530,9 +515,6 @@ void visual_pid_update(float ex, float ey, float dt, bool enable)
     g.yaw_pwm = FC_RC_PWM_TRIM;
 }
 
-// Fresh ATTITUDE only: fc_mavlink_get_attitude does not age out samples.
-// Arm on first sighting, then require time_boot_ms to advance (proves a new
-// message). Reject unchanged samples older than kAttFreshMs.
 bool get_fresh_attitude(fc_mav_attitude_t *out)
 {
     fc_mav_attitude_t att = {};
@@ -544,7 +526,7 @@ bool get_fresh_attitude(fc_mav_attitude_t *out)
         g.att_boot_ms = att.time_boot_ms;
         g.att_change_wall_ms = t;
         g.att_watch_init = true;
-        return false; // do not treat the first cached sample as proven-fresh
+        return false;
     }
     if (att.time_boot_ms != g.att_boot_ms) {
         g.att_boot_ms = att.time_boot_ms;
@@ -553,78 +535,10 @@ bool get_fresh_attitude(fc_mav_attitude_t *out)
         return true;
     }
     if ((t - g.att_change_wall_ms) > kAttFreshMs) {
-        return false; // repeated old sample
+        return false;
     }
     *out = att;
     return true;
-}
-
-bool update_imu_liftoff_cues(float dt, float *az_delta_mg, float *vib_mg,
-                             float *up_accel_mps2)
-{
-    *az_delta_mg = 0;
-    *vib_mg = 0;
-    *up_accel_mps2 = 0;
-    fc_mav_scaled_imu_t imu = {};
-    if (!fc_mavlink_get_scaled_imu(&imu)) {
-        return false;
-    }
-    const float ax = (float)imu.xacc_mG;
-    const float ay = (float)imu.yacc_mG;
-    const float az = (float)imu.zacc_mG;
-    if (!g.accel_lp_init) {
-        g.ax_lp = ax;
-        g.ay_lp = ay;
-        g.az_lp = az;
-        g.accel_lp_init = true;
-    } else {
-        g.ax_lp = 0.9f * g.ax_lp + 0.1f * ax;
-        g.ay_lp = 0.9f * g.ay_lp + 0.1f * ay;
-        g.az_lp = 0.9f * g.az_lp + 0.1f * az;
-    }
-    const float hx = ax - g.ax_lp;
-    const float hy = ay - g.ay_lp;
-    const float hz = az - g.az_lp;
-    *vib_mg = sqrtf(hx * hx + hy * hy + hz * hz);
-    *az_delta_mg = fabsf(fabsf(az) - 1000.0f);
-
-    fc_mav_attitude_t att = {};
-    float a_up_mps2 = 0;
-    if (get_fresh_attitude(&att)) {
-        const float ax_mps2 = ax * 0.00980665f;
-        const float ay_mps2 = ay * 0.00980665f;
-        const float az_mps2 = az * 0.00980665f;
-        const float cr = cosf(att.roll_rad);
-        const float sr = sinf(att.roll_rad);
-        const float cp = cosf(att.pitch_rad);
-        const float sp = sinf(att.pitch_rad);
-        const float f_down = (-sp) * ax_mps2 + (sr * cp) * ay_mps2 + (cr * cp) * az_mps2;
-        // SCALED_IMU is specific force: at rest its vector opposes gravity,
-        // so the level NED-down projection is about -g. Inertial acceleration
-        // is specific force plus gravity; upward is the negative NED-down axis.
-        a_up_mps2 = -(f_down + 9.80665f);
-    } else {
-        // No fresh attitude — body-z only; still valid for short-horizon vz cue.
-        a_up_mps2 = -((az * 0.00980665f) + 9.80665f);
-    }
-    if (!g.imu_up_accel_lp_init) {
-        g.imu_up_accel_lp = a_up_mps2;
-        g.imu_up_accel_lp_init = true;
-    } else {
-        g.imu_up_accel_lp +=
-            kUpAccelFilterAlpha * (a_up_mps2 - g.imu_up_accel_lp);
-    }
-    *up_accel_mps2 = g.imu_up_accel_lp;
-    g.imu_vz_est = kImuVzLeak * g.imu_vz_est + a_up_mps2 * dt;
-    g.imu_vz_est = clampf(g.imu_vz_est, -1.0f, 1.5f);
-    return true;
-}
-
-void update_initial_height_estimate(float dt, bool have_imu)
-{
-    if (!g.imu_liftoff || !g.rel_h_active || !have_imu) return;
-    g.rel_h_cm += g.imu_vz_est * dt * 100.0f;
-    g.rel_h_cm = clampf(g.rel_h_cm, 0.0f, kRelHMaxCm);
 }
 
 bool capture_attitude_baseline()
@@ -639,11 +553,8 @@ bool capture_attitude_baseline()
     g.origin_yaw_deg = att.yaw_rad * kRadToDeg;
     g.origin_att_valid = true;
     g.origin_drift_ms = 0;
-    g.mode_confirm_start_ms = 0;
-    g.mode_request_ms = 0;
-    g.mode_lost_ms = 0;
     ESP_LOGW(TAG,
-             "Attitude baseline R/P/Y=%.1f/%.1f/%.1f (STABILIZE — no XY origin)",
+             "Tracking attitude ref R/P/Y=%.1f/%.1f/%.1f (STABILIZE)",
              (double)g.origin_roll_deg, (double)g.origin_pitch_deg,
              (double)g.origin_yaw_deg);
     return true;
@@ -657,11 +568,62 @@ float yaw_delta_deg(float a, float b)
     return d;
 }
 
+bool check_rapid_upward_accel(uint32_t t_ms)
+{
+    // Active ONLY while tracking owns control; never active in PILOT_MANUAL.
+    if (g.owner != AUTO_OWNER_TRACKING || !is_tracking_state(g.state)) {
+        g.rapid_up_accel_ms = 0;
+        g.imu_up_accel_lp_init = false;
+        return false;
+    }
+    fc_mav_scaled_imu_t imu = {};
+    if (!fc_mavlink_get_scaled_imu(&imu)) {
+        g.rapid_up_accel_ms = 0;
+        return false;
+    }
+    const float ax_mps2 = (float)imu.xacc_mG * 0.00980665f;
+    const float ay_mps2 = (float)imu.yacc_mG * 0.00980665f;
+    const float az_mps2 = (float)imu.zacc_mG * 0.00980665f;
+
+    fc_mav_attitude_t att = {};
+    float a_up_mps2 = 0.0f;
+    if (get_fresh_attitude(&att)) {
+        const float cr = cosf(att.roll_rad);
+        const float sr = sinf(att.roll_rad);
+        const float cp = cosf(att.pitch_rad);
+        const float sp = sinf(att.pitch_rad);
+        const float f_down = (-sp) * ax_mps2 + (sr * cp) * ay_mps2 + (cr * cp) * az_mps2;
+        // SCALED_IMU is specific force: at rest its vector opposes gravity (~ -g along NED-down).
+        a_up_mps2 = -(f_down + 9.80665f);
+    } else {
+        a_up_mps2 = -(az_mps2 + 9.80665f);
+    }
+
+    if (!g.imu_up_accel_lp_init) {
+        g.imu_up_accel_lp = a_up_mps2;
+        g.imu_up_accel_lp_init = true;
+    } else {
+        g.imu_up_accel_lp += kUpAccelFilterAlpha * (a_up_mps2 - g.imu_up_accel_lp);
+    }
+
+    if (g.imu_up_accel_lp >= kRapidUpAccelMps2) {
+        if (!g.rapid_up_accel_ms) g.rapid_up_accel_ms = t_ms;
+        if ((uint32_t)(t_ms - g.rapid_up_accel_ms) >= kRapidUpAccelPersistMs) {
+            ESP_LOGE(TAG,
+                     "Rapid upward acceleration %.2f m/s^2 persists — controlled landing",
+                     (double)g.imu_up_accel_lp);
+            return true;
+        }
+    } else {
+        g.rapid_up_accel_ms = 0;
+    }
+    return false;
+}
+
 bool check_instability(bool visual_on)
 {
     fc_mav_attitude_t att = {};
     if (!get_fresh_attitude(&att)) {
-        // Stale/missing/repeated attitude during flight → fail safe after persist.
         const uint32_t t = now_ms();
         if (!g.instability_ms) g.instability_ms = t;
         if ((t - g.instability_ms) >= kInstabilityPersistMs) {
@@ -690,7 +652,6 @@ bool check_instability(bool visual_on)
             bad = true;
         }
     }
-    // Attitude drift vs recorded start attitude reference (not world XY).
     if (g.origin_att_valid) {
         if (fabsf(roll_deg - g.origin_roll_deg) > kOriginAttDriftDeg ||
             fabsf(pitch_deg - g.origin_pitch_deg) > kOriginAttDriftDeg ||
@@ -709,7 +670,6 @@ bool check_instability(bool visual_on)
         g.sat_ms = 0;
     }
 
-    // H2: only gyro/accel/attitude/AHRS bits — not GPS etc.
     fc_mav_sys_status_t sys = {};
     if (fc_mavlink_get_sys_status(&sys)) {
         const uint32_t watched = sys.sensors_enabled & kSysHealthWatchMask;
@@ -745,7 +705,6 @@ bool check_instability(bool visual_on)
     return false;
 }
 
-// M2: freeze if no new seq for >600 ms, or no summary / age >1000 ms.
 bool camera_frozen(bool have_det, uint32_t age_ms, uint32_t seq, uint32_t t_ms)
 {
     if (!have_det) return true;
@@ -755,17 +714,14 @@ bool camera_frozen(bool have_det, uint32_t age_ms, uint32_t seq, uint32_t t_ms)
         g.last_seen_frame_ms = t_ms;
         return false;
     }
-    // Same seq as last accepted frame — stale if held too long.
     return (t_ms - g.last_seen_frame_ms) > 600u;
 }
 
-// H3: ON_GROUND alone is insufficient.
 bool touchdown_confirmed(bool laser_ok, float h_cm)
 {
     const uint32_t t = now_ms();
     const bool thr_low = g.thr_pct <= 5;
     const bool h_low = laser_ok && h_cm <= kLandHeightNearCm;
-    // If laser missing, do not invent height — require AP landed_state path.
 
     fc_mav_extended_sys_state_t ext = {};
     bool on_ground_persist = false;
@@ -790,7 +746,6 @@ bool touchdown_confirmed(bool laser_ok, float h_cm)
                     fabsf(att.pitch_rad * kRadToDeg) < 8.0f;
     }
 
-    // Path A: persistent ON_GROUND + thr low (+ height if laser trusted).
     if (on_ground_persist && thr_low && att_level) {
         if (laser_ok && !h_low) {
             // Still reading high AGL — do not trust ON_GROUND alone.
@@ -801,7 +756,6 @@ bool touchdown_confirmed(bool laser_ok, float h_cm)
         }
     }
 
-    // Path B: no/unreliable landed_state — thr + laser low + level + persist.
     if (thr_low && h_low && att_level) {
         if (!g.touchdown_ms) g.touchdown_ms = t;
         return (t - g.touchdown_ms) >= kTouchdownHoldMs;
@@ -811,13 +765,26 @@ bool touchdown_confirmed(bool laser_ok, float h_cm)
     return false;
 }
 
-void request_auto_telemetry()
+bool compute_tracking_ready_unlocked()
 {
-    (void)fc_mavlink_request_attitude(100000);
-    (void)fc_mavlink_request_scaled_imu(50000);
-    (void)fc_mavlink_request_extended_sys_state(200000);
-    (void)fc_mavlink_request_sys_status(500000);
-    (void)fc_mavlink_request_servo_output_raw(100000);
+    const bool green_ok = g.green_ok_streak >= kGreenReliableFrames;
+    const bool laser_ok = g.laser_ok_streak >= kLaserReliableFrames;
+    const bool state_ok = (g.state == AUTO_STATE_IDLE || g.state == AUTO_STATE_PILOT_MANUAL);
+    const bool sticks_ok = (!g.pilot_connected) || g.pilot_sticks_neutral;
+    return green_ok && laser_ok && g.fc_mode_stabilize &&
+           !g.emergency_latched && !g.link_loss_latched &&
+           state_ok && sticks_ok;
+}
+
+void trigger_pilot_takeover_unlocked(const char *why)
+{
+    g.session_active = true;
+    g.streaming = true;
+    g.roll_pwm = g.pilot_roll_pwm;
+    g.pitch_pwm = g.pilot_pitch_pwm;
+    g.yaw_pwm = g.pilot_yaw_pwm;
+    g.thr_pct = g.pilot_thr_pct;
+    enter_state(AUTO_STATE_PILOT_MANUAL, why);
 }
 
 } // namespace
@@ -826,12 +793,8 @@ extern "C" const char *auto_flight_state_name(auto_flight_state_t s)
 {
     switch (s) {
         case AUTO_STATE_IDLE: return "IDLE";
-        case AUTO_STATE_PREFLIGHT: return "PREFLIGHT";
-        case AUTO_STATE_ARMING: return "ARMING";
-        case AUTO_STATE_GENTLE_LIFTOFF_IMU: return "GENTLE_LIFTOFF_IMU";
-        case AUTO_STATE_HOVER_SETTLE: return "HOVER_SETTLE";
+        case AUTO_STATE_PILOT_MANUAL: return "PILOT_MANUAL";
         case AUTO_STATE_EXPOSURE_WAIT_5S: return "EXPOSURE_WAIT_5S";
-        case AUTO_STATE_SENSOR_ACQUISITION: return "SENSOR_ACQUISITION";
         case AUTO_STATE_ACTIVE_VISUAL_TRACKING: return "ACTIVE_VISUAL_TRACKING";
         case AUTO_STATE_TARGET_RECOVERY_20S: return "TARGET_RECOVERY_20S";
         case AUTO_STATE_CONTROLLED_LANDING: return "CONTROLLED_LANDING";
@@ -843,6 +806,15 @@ extern "C" const char *auto_flight_state_name(auto_flight_state_t s)
     }
 }
 
+extern "C" const char *auto_flight_owner_name(auto_control_owner_t o)
+{
+    switch (o) {
+        case AUTO_OWNER_PILOT: return "PILOT";
+        case AUTO_OWNER_TRACKING: return "TRACKING";
+        default: return "NONE";
+    }
+}
+
 extern "C" void auto_flight_init(void)
 {
     if (!g_mtx) {
@@ -850,13 +822,18 @@ extern "C" void auto_flight_init(void)
     }
     memset(&g, 0, sizeof(g));
     g.state = AUTO_STATE_IDLE;
+    g.owner = AUTO_OWNER_NONE;
     g.roll_pwm = FC_RC_PWM_TRIM;
     g.pitch_pwm = FC_RC_PWM_TRIM;
     g.yaw_pwm = FC_RC_PWM_TRIM;
+    g.pilot_roll_pwm = FC_RC_PWM_TRIM;
+    g.pilot_pitch_pwm = FC_RC_PWM_TRIM;
+    g.pilot_yaw_pwm = FC_RC_PWM_TRIM;
+    g.pilot_sticks_neutral = true;
     g.pid_roll = {kVisKp, kVisKi, kVisKd, 0, 0, kVisILimit, false};
     g.pid_pitch = {kVisKp, kVisKi, kVisKd, 0, 0, kVisILimit, false};
     g.pid_height = {kHKp, kHKi, kHKd, 0, 0, kHILimit, false};
-    set_status("AUTO idle");
+    set_status("Idle — fly manually in STABILIZE; await green + laser");
 }
 
 extern "C" bool auto_flight_session_active(void)
@@ -884,6 +861,16 @@ extern "C" bool auto_flight_link_loss_latched(void)
     bool v = false;
     if (lock_ms(20)) {
         v = g.link_loss_latched;
+        unlock();
+    }
+    return v;
+}
+
+extern "C" bool auto_flight_hb_inhibit_requested(void)
+{
+    bool v = false;
+    if (lock_ms(20)) {
+        v = g.link_loss_latched && g.land_failsafe_fallback;
         unlock();
     }
     return v;
@@ -928,14 +915,18 @@ extern "C" void auto_flight_get_status(auto_flight_status_t *out)
         return;
     }
     out->state = g.state;
+    out->owner = g.owner;
     out->session_active = g.session_active;
     out->emergency_latched = g.emergency_latched;
     out->link_loss_latched = g.link_loss_latched;
+    out->fc_mode_stabilize = g.fc_mode_stabilize;
     out->visual_enabled = kEnableVisualCorrections &&
                           (g.state == AUTO_STATE_ACTIVE_VISUAL_TRACKING);
     out->laser_trusted = g.laser_ok_streak >= kLaserReliableFrames;
     out->green_trusted = g.green_ok_streak >= kGreenReliableFrames;
-    out->imu_liftoff_detected = g.imu_liftoff;
+    out->tracking_ready = compute_tracking_ready_unlocked();
+    out->pilot_connected = g.pilot_connected;
+    out->sticks_neutral = g.pilot_sticks_neutral;
     out->landed_state_available = g.landed_state_valid;
     out->landed_state = g.landed_state;
     out->state_ms = now_ms() - g.state_enter_ms;
@@ -954,42 +945,215 @@ extern "C" void auto_flight_get_status(auto_flight_status_t *out)
     out->pitch_cmd_deg = g.pitch_cmd_deg;
     out->thr_pct_cmd = (float)g.thr_pct;
     out->hover_thr_pct = g.hover_thr_pct;
-    out->climb_est_m_s = g.imu_vz_est;
+    out->pilot_roll_pwm = g.pilot_roll_pwm;
+    out->pilot_pitch_pwm = g.pilot_pitch_pwm;
+    out->pilot_yaw_pwm = g.pilot_yaw_pwm;
+    out->pilot_thr_pct = g.pilot_thr_pct;
     snprintf(out->status, sizeof(out->status), "%s", g.status);
     unlock();
 }
 
+extern "C" bool auto_flight_set_pilot_input(bool connected,
+                                            uint16_t roll_pwm,
+                                            uint16_t pitch_pwm,
+                                            uint16_t yaw_pwm,
+                                            uint16_t thr_pct,
+                                            char *err,
+                                            size_t err_len)
+{
+    const uint16_t r = clamp_u16((int)roll_pwm, FC_RC_PWM_MIN, FC_RC_PWM_MAX);
+    const uint16_t p = clamp_u16((int)pitch_pwm, FC_RC_PWM_MIN, FC_RC_PWM_MAX);
+    const uint16_t y = clamp_u16((int)yaw_pwm, FC_RC_PWM_MIN, FC_RC_PWM_MAX);
+    const uint16_t thr = clamp_u16((int)thr_pct, 0, FC_THR_PERMILLE_MAX);
+    const uint32_t t = now_ms();
+
+    if (!lock_ms(40)) {
+        if (err && err_len) snprintf(err, err_len, "lock busy");
+        return false;
+    }
+
+    // Each packet is also a heartbeat. Identical stick/throttle values remain
+    // live pilot input; loss is based on missing packets or an explicit disconnect.
+    g.pilot_connected = connected;
+    g.pilot_last_rx_ms = connected ? t : 0;
+    g.pilot_roll_pwm = connected ? r : FC_RC_PWM_TRIM;
+    g.pilot_pitch_pwm = connected ? p : FC_RC_PWM_TRIM;
+    g.pilot_yaw_pwm = connected ? y : FC_RC_PWM_TRIM;
+    g.pilot_thr_pct = connected ? thr : 0;
+    g.pilot_sticks_neutral = !connected ||
+                             sticks_within_band(g.pilot_roll_pwm, g.pilot_pitch_pwm,
+                                                g.pilot_yaw_pwm, kStickNeutralBandUs);
+
+    if (g.emergency_latched || g.link_loss_latched) {
+        unlock();
+        if (err && err_len) snprintf(err, err_len, "Safety latched");
+        return false;
+    }
+
+    const bool stab = fc_reports_stabilize();
+    g.fc_mode_stabilize = stab;
+
+    // Immediate PILOT takeover from any tracking state on meaningful stick movement.
+    if (connected && is_tracking_state(g.state)) {
+        const bool stick_moved = !sticks_within_band(r, p, y, kPilotTakeoverStickUs);
+        const bool thr_moved = abs((int)thr - (int)g.tracking_entry_thr_pct) > kPilotTakeoverThrPct;
+        if (stick_moved || thr_moved) {
+            trigger_pilot_takeover_unlocked(
+                "Pilot takeover — visual tracking paused (sticks moved)");
+            unlock();
+            return true;
+        }
+    }
+
+    if (!connected) {
+        if (g.state == AUTO_STATE_PILOT_MANUAL) {
+            const bool armed = fc_is_armed();
+            if (armed) {
+                g.link_loss_latched = true;
+                g.session_active = false;
+                g.land_failsafe_pending = true;
+                g.land_failsafe_confirmed = false;
+                g.land_failsafe_fallback = false;
+                g.land_failsafe_start_ms = t;
+                g.land_failsafe_last_tx_ms = t;
+                g.link_loss_ground_ms = 0;
+                g.link_loss_stabilize_last_tx_ms = 0;
+                g.link_loss_stabilize_restored = false;
+                clear_control_outputs();
+                enter_state(AUTO_STATE_LINK_LOSS_ABORT,
+                            "Controller disconnected while armed — requesting FC LAND");
+            } else {
+                g.session_active = false;
+                g.streaming = false;
+                clear_control_outputs();
+                enter_state(AUTO_STATE_IDLE, "Controller disconnected (disarmed)");
+            }
+            unlock();
+            (void)fc_command_centre_set_auto(false);
+            if (armed && !fc_mavlink_set_mode_land()) {
+                if (lock_ms(40)) {
+                    g.land_failsafe_pending = false;
+                    g.land_failsafe_fallback = true;
+                    set_status("Controller disconnected (LATCHED) — LAND TX failed; RC released & GCS HB stopped");
+                    unlock();
+                }
+            }
+            return true;
+        }
+        unlock();
+        return true;
+    }
+
+    if (!stab) {
+        if (g.state == AUTO_STATE_PILOT_MANUAL) {
+            g.streaming = false;
+            set_status("Waiting FC STABILIZE — pilot RC override paused");
+        }
+        unlock();
+        if (err && err_len) snprintf(err, err_len, "FC must report STABILIZE");
+        return false;
+    }
+
+    bool need_claim = false;
+    if (g.state == AUTO_STATE_IDLE) {
+        need_claim = true;
+    } else if (g.state == AUTO_STATE_PILOT_MANUAL) {
+        g.roll_pwm = r;
+        g.pitch_pwm = p;
+        g.yaw_pwm = y;
+        g.thr_pct = thr;
+        g.streaming = true;
+        g.session_active = true;
+        g.owner = AUTO_OWNER_PILOT;
+    }
+    unlock();
+
+    if (need_claim) {
+        fc_command_status_t st = {};
+        fc_command_centre_get_status(&st);
+        if (!st.fc_connected || st.flight_enabled || st.motor_test_enabled) {
+            if (err && err_len) {
+                snprintf(err, err_len, "FC offline or motor-test/manual conflict");
+            }
+            return false;
+        }
+        if (!fc_command_centre_set_auto(true)) {
+            if (err && err_len) snprintf(err, err_len, "FC must report STABILIZE");
+            return false;
+        }
+        if (lock_ms(40)) {
+            if (g.state == AUTO_STATE_IDLE && !g.emergency_latched && !g.link_loss_latched) {
+                g.session_active = true;
+                g.streaming = true;
+                g.roll_pwm = r;
+                g.pitch_pwm = p;
+                g.yaw_pwm = y;
+                g.thr_pct = thr;
+                enter_state(AUTO_STATE_PILOT_MANUAL,
+                            "PILOT manual STABILIZE (USB controller active)");
+            }
+            unlock();
+        }
+    }
+    return true;
+}
+
+extern "C" bool auto_flight_pilot_takeover(char *err, size_t err_len)
+{
+    const uint32_t t = now_ms();
+    if (!lock_ms(40)) {
+        if (err && err_len) snprintf(err, err_len, "lock busy");
+        return false;
+    }
+    if (g.emergency_latched || g.link_loss_latched) {
+        unlock();
+        if (err && err_len) snprintf(err, err_len, "Safety latched");
+        return false;
+    }
+    if (!is_tracking_state(g.state)) {
+        unlock();
+        return true;
+    }
+    if (!g.pilot_connected || !g.pilot_last_rx_ms ||
+        (t - g.pilot_last_rx_ms) > kPilotInputFreshMs) {
+        unlock();
+        if (err && err_len) snprintf(err, err_len, "Fresh pilot input unavailable");
+        return false;
+    }
+    if (!fc_reports_stabilize()) {
+        unlock();
+        if (err && err_len) snprintf(err, err_len, "FC must report STABILIZE");
+        return false;
+    }
+    trigger_pilot_takeover_unlocked("Tracking switch OFF — PILOT control");
+    unlock();
+    return true;
+}
+
 extern "C" void auto_flight_on_link_lost(void)
 {
-    // C3: called from mark_link_lost. Do NOT disarm. Do NOT block on MAVLink.
     if (!lock_ms(50)) {
-        // Best-effort without lock if contended with E-Stop.
         g.link_loss_latched = true;
         g.session_active = false;
         g.streaming = false;
         g.thr_pct = 0;
+        g.owner = AUTO_OWNER_NONE;
         g.state = AUTO_STATE_LINK_LOSS_ABORT;
         return;
     }
     if (!g.session_active && g.state != AUTO_STATE_LANDING_UNCONFIRMED &&
-        g.state != AUTO_STATE_CONTROLLED_LANDING &&
-        g.state != AUTO_STATE_GENTLE_LIFTOFF_IMU &&
-        g.state != AUTO_STATE_HOVER_SETTLE &&
-        g.state != AUTO_STATE_EXPOSURE_WAIT_5S &&
-        g.state != AUTO_STATE_SENSOR_ACQUISITION &&
-        g.state != AUTO_STATE_ACTIVE_VISUAL_TRACKING &&
-        g.state != AUTO_STATE_TARGET_RECOVERY_20S &&
-        g.state != AUTO_STATE_ARMING &&
-        g.state != AUTO_STATE_PREFLIGHT) {
+        g.state != AUTO_STATE_CONTROLLED_LANDING) {
         unlock();
         return;
     }
-    ESP_LOGE(TAG, "LINK LOSS during AUTO — abort session (no ESP disarm; no resume)");
     g.link_loss_latched = true;
     g.session_active = false;
+    g.link_loss_ground_ms = 0;
+    g.link_loss_stabilize_last_tx_ms = 0;
+    g.link_loss_stabilize_restored = false;
     clear_control_outputs();
     enter_state(AUTO_STATE_LINK_LOSS_ABORT,
-                "Link lost — AUTO aborted; clear latch + Start to retry");
+                "Link lost during flight — RC stopped; FC FS_GCS owns failsafe");
     unlock();
 }
 
@@ -999,18 +1163,19 @@ extern "C" bool auto_flight_clear_emergency_latch(char *err, size_t err_len)
         if (err && err_len) snprintf(err, err_len, "lock busy");
         return false;
     }
-    if (!g.emergency_latched && !g.link_loss_latched) {
-        unlock();
-        if (err && err_len) snprintf(err, err_len, "No safety latch set");
-        return false;
-    }
     if (g.session_active) {
         unlock();
-        if (err && err_len) snprintf(err, err_len, "Stop session before clearing latch");
+        if (err && err_len) snprintf(err, err_len, "Stop active session first");
         return false;
     }
     g.emergency_latched = false;
     g.link_loss_latched = false;
+    g.land_failsafe_pending = false;
+    g.land_failsafe_confirmed = false;
+    g.land_failsafe_fallback = false;
+    g.link_loss_ground_ms = 0;
+    g.link_loss_stabilize_last_tx_ms = 0;
+    g.link_loss_stabilize_restored = false;
     enter_state(AUTO_STATE_IDLE, "Safety latch cleared");
     unlock();
     return true;
@@ -1018,20 +1183,45 @@ extern "C" bool auto_flight_clear_emergency_latch(char *err, size_t err_len)
 
 extern "C" bool auto_flight_start(char *err, size_t err_len)
 {
-    if (!lock_ms(200)) {
+    if (!lock_ms(100)) {
         if (err && err_len) snprintf(err, err_len, "lock busy");
         return false;
     }
     if (g.emergency_latched || g.link_loss_latched) {
         unlock();
         if (err && err_len) {
-            snprintf(err, err_len, "Safety latched — clear latch before restart");
+            snprintf(err, err_len, "Safety latched — clear latch before tracking");
         }
         return false;
     }
-    if (g.session_active) {
+    if (is_tracking_state(g.state) ||
+        g.state == AUTO_STATE_CONTROLLED_LANDING ||
+        g.state == AUTO_STATE_LANDING_UNCONFIRMED) {
         unlock();
-        if (err && err_len) snprintf(err, err_len, "AUTO already active");
+        if (err && err_len) snprintf(err, err_len, "Tracking/landing already active");
+        return false;
+    }
+    if (g.state != AUTO_STATE_PILOT_MANUAL || g.owner != AUTO_OWNER_PILOT ||
+        !g.session_active || !g.pilot_connected || !g.pilot_last_rx_ms ||
+        (now_ms() - g.pilot_last_rx_ms) > kPilotInputFreshMs) {
+        unlock();
+        if (err && err_len) snprintf(err, err_len, "Arm and fly manually in PILOT control first");
+        return false;
+    }
+    const bool green_ready = g.green_ok_streak >= kGreenReliableFrames;
+    const bool laser_ready = g.laser_ok_streak >= kLaserReliableFrames;
+    if (!green_ready || !laser_ready) {
+        unlock();
+        if (err && err_len) {
+            snprintf(err, err_len, "Need both green object and laser height ready");
+        }
+        return false;
+    }
+    if (g.pilot_connected && !g.pilot_sticks_neutral) {
+        unlock();
+        if (err && err_len) {
+            snprintf(err, err_len, "Center joystick sticks before starting tracking");
+        }
         return false;
     }
     unlock();
@@ -1042,8 +1232,19 @@ extern "C" bool auto_flight_start(char *err, size_t err_len)
         if (err && err_len) snprintf(err, err_len, "FC offline");
         return false;
     }
+    if (!st.fc_armed) {
+        if (err && err_len) snprintf(err, err_len, "Arm and fly manually before starting tracking");
+        return false;
+    }
+    if (strcmp(st.flight_mode, "STABILIZE") != 0 || !fc_reports_stabilize()) {
+        if (err && err_len) {
+            snprintf(err, err_len, "FC must report STABILIZE (got %s)",
+                     st.flight_mode[0] ? st.flight_mode : "—");
+        }
+        return false;
+    }
     if (st.flight_enabled) {
-        if (err && err_len) snprintf(err, err_len, "Revoke manual flight first");
+        if (err && err_len) snprintf(err, err_len, "Revoke manual flight panel first");
         return false;
     }
     if (st.motor_test_enabled) {
@@ -1051,56 +1252,35 @@ extern "C" bool auto_flight_start(char *err, size_t err_len)
         return false;
     }
 
-    if (!fc_command_centre_set_auto(true)) {
-        if (err && err_len) snprintf(err, err_len, "Could not claim AUTO RC session");
-        return false;
+    if (!fc_command_centre_auto_enabled()) {
+        if (!fc_command_centre_set_auto(true)) {
+            if (err && err_len) snprintf(err, err_len, "Could not claim STABILIZE RC override");
+            return false;
+        }
     }
 
     if (!lock_ms(200)) {
-        (void)fc_command_centre_set_auto(false);
         if (err && err_len) snprintf(err, err_len, "lock busy after claim");
         return false;
     }
+    g.fc_mode_stabilize = true;
     g.session_active = true;
     g.streaming = true;
-    g.thr_pct = 0;
+    // Preserve pilot's current hover throttle (clamped to tracking ceiling); never jump.
+    const uint16_t base_thr = g.pilot_connected ? g.pilot_thr_pct : g.thr_pct;
+    g.hover_thr_pct = clampf((float)base_thr, 0.0f, (float)kHeightThrMaxPct);
+    g.thr_pct = (uint16_t)g.hover_thr_pct;
+    g.tracking_entry_thr_pct = base_thr;
     neutral_attitude();
-    g.hover_thr_pct = 0;
-    g.hover_learned = false;
-    g.hover_stable_ms = 0;
-    g.height_filt_valid = false;
-    g.green_ok_streak = 0;
     g.green_miss_streak = 0;
-    g.laser_ok_streak = 0;
-    g.imu_liftoff = false;
-    g.hover_settling = false;
-    g.arm_sent = false;
     g.disarm_sent = false;
-    g.liftoff_score_streak = 0;
-    g.last_seen_frame_seq = 0;
-    g.last_seen_frame_ms = 0;
-    g.rel_h_active = false;
-    g.rel_h_cm = 0;
     g.origin_drift_ms = 0;
-    g.origin_att_valid = false;
-    g.att_watch_init = false;
-    g.att_boot_ms = 0;
-    g.att_change_wall_ms = 0;
-    g.imu_stale_ms = 0;
-    g.liftoff_cap_ms = 0;
-    g.rapid_up_accel_ms = 0;
-    g.imu_up_accel_lp = 0.0f;
-    g.imu_up_accel_lp_init = false;
-    pid_reset(&g.pid_roll);
-    pid_reset(&g.pid_pitch);
-    pid_reset(&g.pid_height);
-    request_auto_telemetry();
-    // Capture attitude baseline at Start; PREFLIGHT retries if attitude stale.
+    g.mode_lost_ms = 0;
+    g.instability_ms = 0;
+    g.sat_ms = 0;
     (void)capture_attitude_baseline();
-    enter_state(AUTO_STATE_PREFLIGHT,
-                g.origin_att_valid
-                    ? "Start — attitude baseline OK (STABILIZE, no GPS/XY hold)"
-                    : "Start — waiting fresh attitude baseline");
+    enter_state(AUTO_STATE_EXPOSURE_WAIT_5S,
+                "Tracking armed — 5 s exposure settle (move sticks for PILOT)");
     unlock();
     return true;
 }
@@ -1113,7 +1293,7 @@ extern "C" bool auto_flight_land(char *err, size_t err_len)
     }
     if (!g.session_active) {
         unlock();
-        if (err && err_len) snprintf(err, err_len, "AUTO not active");
+        if (err && err_len) snprintf(err, err_len, "No active tracking/pilot session");
         return false;
     }
     if (g.state == AUTO_STATE_EMERGENCY_STOP || g.state == AUTO_STATE_LINK_LOSS_ABORT) {
@@ -1138,7 +1318,6 @@ extern "C" bool auto_flight_emergency_stop(char *err, size_t err_len)
 {
     (void)err;
     (void)err_len;
-    // H4: latch under lock quickly; do slow MAVLink outside the lock.
     if (lock_ms(100)) {
         g.emergency_latched = true;
         g.session_active = false;
@@ -1150,6 +1329,7 @@ extern "C" bool auto_flight_emergency_stop(char *err, size_t err_len)
         g.session_active = false;
         g.streaming = false;
         g.thr_pct = 0;
+        g.owner = AUTO_OWNER_NONE;
         g.state = AUTO_STATE_EMERGENCY_STOP;
     }
 
@@ -1173,23 +1353,60 @@ extern "C" bool auto_flight_emergency_stop(char *err, size_t err_len)
 extern "C" void auto_flight_tick(uint32_t t_ms)
 {
     if (!lock_ms(30)) {
-        return; // skip one 20 Hz tick rather than block the service loop
+        return;
     }
 
-    // Non-producing terminal / latch states.
-    if (g.emergency_latched && g.state == AUTO_STATE_EMERGENCY_STOP) {
-        clear_control_outputs();
-        unlock();
-        return;
-    }
-    if (g.link_loss_latched && g.state == AUTO_STATE_LINK_LOSS_ABORT) {
-        clear_control_outputs();
-        unlock();
-        return;
-    }
-    if (!g.session_active && g.state != AUTO_STATE_LANDING_UNCONFIRMED) {
-        unlock();
-        return;
+    // Always refresh FC STABILIZE status and live green/laser readiness from existing telemetry.
+    g.fc_mode_stabilize = fc_reports_stabilize();
+    fc_mav_attitude_t att_poll = {};
+    (void)get_fresh_attitude(&att_poll);
+
+    // Expire stale browser controller input promptly; if armed under pilot ownership,
+    // trigger the existing link-loss safety path and release RC overrides immediately.
+    if (g.pilot_connected && (t_ms - g.pilot_last_rx_ms) > kPilotInputFreshMs) {
+        g.pilot_connected = false;
+        g.pilot_roll_pwm = FC_RC_PWM_TRIM;
+        g.pilot_pitch_pwm = FC_RC_PWM_TRIM;
+        g.pilot_yaw_pwm = FC_RC_PWM_TRIM;
+        g.pilot_thr_pct = 0;
+        g.pilot_sticks_neutral = true;
+        if (g.state == AUTO_STATE_PILOT_MANUAL) {
+            const bool armed = fc_is_armed();
+            if (armed) {
+                ESP_LOGE(TAG,
+                         "Pilot controller packet timeout (>%u ms) while armed — requesting FC LAND",
+                         (unsigned)kPilotInputFreshMs);
+                g.link_loss_latched = true;
+                g.session_active = false;
+                g.land_failsafe_pending = true;
+                g.land_failsafe_confirmed = false;
+                g.land_failsafe_fallback = false;
+                g.land_failsafe_start_ms = t_ms;
+                g.land_failsafe_last_tx_ms = t_ms;
+                g.link_loss_ground_ms = 0;
+                g.link_loss_stabilize_last_tx_ms = 0;
+                g.link_loss_stabilize_restored = false;
+                clear_control_outputs();
+                enter_state(AUTO_STATE_LINK_LOSS_ABORT,
+                            "Pilot controller timeout while armed — requesting FC LAND");
+            } else {
+                g.session_active = false;
+                g.streaming = false;
+                clear_control_outputs();
+                enter_state(AUTO_STATE_IDLE, "Controller stream timed out (disarmed)");
+            }
+            unlock();
+            (void)fc_command_centre_set_auto(false);
+            if (armed && !fc_mavlink_set_mode_land()) {
+                if (lock_ms(40)) {
+                    g.land_failsafe_pending = false;
+                    g.land_failsafe_fallback = true;
+                    set_status("Pilot timeout (LATCHED) — LAND TX failed; RC released & GCS HB stopped");
+                    unlock();
+                }
+            }
+            return;
+        }
     }
 
     const float dt = 0.05f;
@@ -1199,23 +1416,13 @@ extern "C" void auto_flight_tick(uint32_t t_ms)
     const bool have_det = custom_detection_get_last_summary(&det, &age_ms, &seq);
 
     float h_cm = 0;
-    const bool laser_ok =
-        have_det && laser_measurement_trusted(det, age_ms, &h_cm);
-    const bool laser_allowed =
-        g.state == AUTO_STATE_SENSOR_ACQUISITION ||
-        g.state == AUTO_STATE_ACTIVE_VISUAL_TRACKING ||
-        g.state == AUTO_STATE_TARGET_RECOVERY_20S ||
-        g.state == AUTO_STATE_CONTROLLED_LANDING ||
-        g.state == AUTO_STATE_LANDING_UNCONFIRMED;
-
-    if (laser_allowed) {
-        if (laser_ok) {
-            update_height_filter(true, h_cm);
-            g.laser_ok_streak++;
-        } else {
-            update_height_filter(false, 0); // M1
-            g.laser_ok_streak = 0;
-        }
+    const bool laser_ok = have_det && laser_measurement_trusted(det, age_ms, &h_cm);
+    if (laser_ok) {
+        update_height_filter(true, h_cm);
+        g.laser_ok_streak++;
+    } else {
+        update_height_filter(false, 0);
+        g.laser_ok_streak = 0;
     }
 
     const bool green_ok = have_det && green_measurement_trusted(det, age_ms);
@@ -1227,450 +1434,202 @@ extern "C" void auto_flight_tick(uint32_t t_ms)
         g.green_miss_streak++;
     }
 
-    const bool visual_active =
-        (g.state == AUTO_STATE_ACTIVE_VISUAL_TRACKING) &&
-        kEnableVisualCorrections;
-
-    if (g.session_active &&
-        g.state >= AUTO_STATE_GENTLE_LIFTOFF_IMU &&
-        g.state <= AUTO_STATE_TARGET_RECOVERY_20S) {
-        if (camera_frozen(have_det, age_ms, seq, t_ms)) {
-            enter_state(AUTO_STATE_CONTROLLED_LANDING, "Camera freeze");
-        } else if (check_instability(visual_active)) {
-            enter_state(AUTO_STATE_CONTROLLED_LANDING, "Instability");
-        }
-    }
-
-    // During flight, keep the FC in its attitude-stabilizing mode. If the mode
-    // changes, pause attitude/vision setpoints, request STABILIZE, and let the
-    // existing controlled-landing path take over if the FC does not confirm it.
-    bool hold_for_mode_recovery = false;
-    if (g.session_active &&
-        g.state >= AUTO_STATE_GENTLE_LIFTOFF_IMU &&
-        g.state <= AUTO_STATE_CONTROLLED_LANDING) {
-        fc_command_status_t st = {};
+    // Terminal latch states: never produce RC output.
+    if (g.emergency_latched && g.state == AUTO_STATE_EMERGENCY_STOP) {
+        clear_control_outputs();
         unlock();
-        fc_command_centre_get_status(&st);
-        if (!lock_ms(30)) return;
-        if (!g.session_active) {
+        return;
+    }
+    if (g.link_loss_latched && g.state == AUTO_STATE_LINK_LOSS_ABORT) {
+        clear_control_outputs();
+        const bool fc_land = fc_reports_land();
+        if (fc_land) {
+            if (!g.land_failsafe_confirmed) {
+                g.land_failsafe_confirmed = true;
+                set_status("Link-loss failsafe (LATCHED) — FC LAND confirmed");
+                ESP_LOGW(TAG, "Link-loss failsafe: FC LAND mode confirmed");
+            }
+            if (g.land_failsafe_pending) {
+                g.land_failsafe_pending = false;
+            }
+        } else if (g.land_failsafe_pending &&
+                   (uint32_t)(t_ms - g.land_failsafe_start_ms) >= kLandModeConfirmMs) {
+            g.land_failsafe_pending = false;
+            g.land_failsafe_fallback = true;
+            set_status("Pilot link lost (LATCHED) — LAND unconfirmed; RC released & GCS HB stopped");
+            ESP_LOGE(TAG,
+                     "Armed pilot link-loss: FC LAND not confirmed within %u ms — fallback active "
+                     "(RC released & GCS HB stopped; never disarming in flight)",
+                     (unsigned)kLandModeConfirmMs);
+        } else if (g.land_failsafe_pending &&
+                   (uint32_t)(t_ms - g.land_failsafe_last_tx_ms) >= kLandModeRetryMs) {
+            g.land_failsafe_last_tx_ms = t_ms;
             unlock();
+            if (!fc_mavlink_set_mode_land()) {
+                if (lock_ms(30)) {
+                    g.land_failsafe_pending = false;
+                    g.land_failsafe_fallback = true;
+                    set_status("Pilot link lost (LATCHED) — LAND retry TX failed; RC released & GCS HB stopped");
+                    unlock();
+                }
+            }
             return;
         }
 
-        if (fc_mode_is_stabilize(st)) {
-            g.mode_lost_ms = 0;
-            g.mode_request_ms = 0;
-        } else {
-            if (!g.mode_lost_ms) g.mode_lost_ms = t_ms;
-            set_status("FC left STABILIZE — requesting mode recovery");
-            request_stabilize_if_due(t_ms);
-            const bool recovery_expired =
-                (uint32_t)(t_ms - g.mode_lost_ms) >= kModeRecoveryTimeoutMs;
-            if (recovery_expired &&
-                g.state != AUTO_STATE_CONTROLLED_LANDING) {
-                enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                            "STABILIZE not restored — controlled landing");
+        // Once LAND touchdown and FC disarm are both confirmed, restore STABILIZE
+        // on the ground. Keep the link-loss latch set; this never arms the FC.
+        fc_mav_extended_sys_state_t ext = {};
+        const bool landed_fresh = fc_mavlink_get_extended_sys_state(&ext) &&
+                                  ext.landed_state == MAV_LANDED_STATE_ON_GROUND &&
+                                  (uint32_t)(t_ms - ext.last_ms) <= kLandedStateFreshMs;
+        if (g.land_failsafe_confirmed && landed_fresh && fc_reports_disarmed()) {
+            if (!g.link_loss_ground_ms) g.link_loss_ground_ms = t_ms;
+            if ((uint32_t)(t_ms - g.link_loss_ground_ms) >= kLandedStatePersistMs) {
+                if (fc_reports_stabilize()) {
+                    if (!g.link_loss_stabilize_restored) {
+                        g.link_loss_stabilize_restored = true;
+                        set_status("Landed/disarmed — STABILIZE restored; safety latch remains set");
+                    }
+                } else if (!g.link_loss_stabilize_last_tx_ms ||
+                           (uint32_t)(t_ms - g.link_loss_stabilize_last_tx_ms) >=
+                               kStabilizeModeRetryMs) {
+                    g.link_loss_stabilize_last_tx_ms = t_ms;
+                    set_status("Landed/disarmed — requesting STABILIZE; safety latch remains set");
+                    unlock();
+                    (void)fc_mavlink_set_mode_stabilize();
+                    return;
+                }
             }
-            hold_for_mode_recovery =
-                g.state != AUTO_STATE_CONTROLLED_LANDING;
-            if (hold_for_mode_recovery) neutral_attitude();
+        } else {
+            g.link_loss_ground_ms = 0;
         }
-    }
-    if (hold_for_mode_recovery) {
-        // Keep the current collective while mode recovery is attempted; do not
-        // advance the climb, visual PID, or height controller without STABILIZE.
         unlock();
         return;
     }
 
-    // Read/transform IMU once per active flight tick. Upward acceleration is
-    // the overshoot safety trigger; the relative-height estimates below remain
-    // target cues only and do not impose a height ceiling.
-    float az_d = 0.0f;
-    float vib = 0.0f;
-    float up_accel_mps2 = 0.0f;
-    bool have_imu = false;
-    if (g.state >= AUTO_STATE_GENTLE_LIFTOFF_IMU &&
-        g.state <= AUTO_STATE_TARGET_RECOVERY_20S) {
-        have_imu = update_imu_liftoff_cues(dt, &az_d, &vib,
-                                            &up_accel_mps2);
-        if (have_imu && up_accel_mps2 >= kRapidUpAccelMps2) {
-            if (!g.rapid_up_accel_ms) g.rapid_up_accel_ms = t_ms;
-            if ((uint32_t)(t_ms - g.rapid_up_accel_ms) >=
-                kRapidUpAccelPersistMs) {
-                ESP_LOGE(TAG,
-                         "Rapid upward acceleration %.2f m/s^2 persists — controlled landing",
-                         (double)up_accel_mps2);
-                enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                            "Rapid upward acceleration — controlled landing");
+    // Safety gates while tracking is active (EXPOSURE_WAIT_5S / ACTIVE_VISUAL_TRACKING / RECOVERY).
+    if (g.session_active && is_tracking_state(g.state)) {
+        // Immediate pilot takeover check on every tick too.
+        if (g.pilot_connected) {
+            const bool stick_moved = !sticks_within_band(
+                g.pilot_roll_pwm, g.pilot_pitch_pwm, g.pilot_yaw_pwm, kPilotTakeoverStickUs);
+            const bool thr_moved =
+                abs((int)g.pilot_thr_pct - (int)g.tracking_entry_thr_pct) > kPilotTakeoverThrPct;
+            if (stick_moved || thr_moved) {
+                trigger_pilot_takeover_unlocked(
+                    "Pilot takeover — visual tracking paused (sticks moved)");
+                unlock();
+                return;
+            }
+        }
+
+        // Verify FC remains in STABILIZE during tracking.
+        if (!g.fc_mode_stabilize) {
+            if (!g.mode_lost_ms) g.mode_lost_ms = t_ms;
+            if ((t_ms - g.mode_lost_ms) >= kModeLostPersistMs) {
+                enter_state(AUTO_STATE_CONTROLLED_LANDING, "FC left STABILIZE — landing");
             }
         } else {
-            g.rapid_up_accel_ms = 0;
+            g.mode_lost_ms = 0;
+        }
+
+        const bool visual_active =
+            (g.state == AUTO_STATE_ACTIVE_VISUAL_TRACKING) && kEnableVisualCorrections;
+        if (is_tracking_state(g.state)) {
+            if (check_rapid_upward_accel(t_ms)) {
+                enter_state(AUTO_STATE_CONTROLLED_LANDING,
+                            "Rapid upward acceleration — controlled landing");
+            } else if (camera_frozen(have_det, age_ms, seq, t_ms)) {
+                enter_state(AUTO_STATE_CONTROLLED_LANDING, "Camera freeze — landing");
+            } else if (check_instability(visual_active)) {
+                enter_state(AUTO_STATE_CONTROLLED_LANDING, "Instability — landing");
+            }
         }
     }
 
     switch (g.state) {
-    case AUTO_STATE_PREFLIGHT: {
-        g.streaming = true;
-        g.thr_pct = 0;
-        neutral_attitude();
-        request_auto_telemetry();
-        // GPS-free: require fresh attitude baseline only (no NED/EKF/LOITER).
-        if (!g.origin_att_valid) {
-            if (!capture_attitude_baseline()) {
-                set_status("Waiting fresh attitude baseline");
-                if ((t_ms - g.state_enter_ms) > 5000) {
-                    enter_state(AUTO_STATE_IDLE,
-                                "No fresh attitude — cannot start AUTO");
-                    g.session_active = false;
-                    g.streaming = false;
-                    unlock();
-                    (void)fc_command_centre_set_auto(false);
-                    return;
-                }
-                break;
-            }
+    case AUTO_STATE_IDLE: {
+        g.owner = AUTO_OWNER_NONE;
+        g.streaming = false;
+        if (!g.fc_mode_stabilize) {
+            set_status("Waiting for FC STABILIZE mode");
+        } else if (compute_tracking_ready_unlocked()) {
+            set_status("Ready — green + laser OK; press START OBJECT TRACKING");
+        } else {
+            set_status("Idle — fly manually in STABILIZE; await green + laser");
         }
-        fc_command_status_t st = {};
-        unlock();
-        fc_command_centre_get_status(&st);
-        if (!lock_ms(30)) return;
-        if (!g.session_active || g.state != AUTO_STATE_PREFLIGHT) break;
-
-        if (fc_mode_is_stabilize(st)) {
-            g.mode_confirm_start_ms = 0;
-            g.mode_request_ms = 0;
-            enter_state(AUTO_STATE_ARMING,
-                        "FC confirmed STABILIZE — arming");
-            break;
-        }
-
-        if (!g.mode_confirm_start_ms) g.mode_confirm_start_ms = t_ms;
-        set_status("Waiting for FC STABILIZE confirmation");
-        request_stabilize_if_due(t_ms);
-        if ((uint32_t)(t_ms - g.mode_confirm_start_ms) >=
-            kModeConfirmTimeoutMs) {
-            ESP_LOGE(TAG, "STABILIZE was not confirmed before arming");
-            g.session_active = false;
+        break;
+    }
+    case AUTO_STATE_PILOT_MANUAL: {
+        g.owner = AUTO_OWNER_PILOT;
+        if (!g.fc_mode_stabilize) {
             g.streaming = false;
-            g.thr_pct = 0;
-            enter_state(AUTO_STATE_IDLE,
-                        "STABILIZE not confirmed — AUTO aborted, no arm");
-            unlock();
-            (void)fc_command_centre_set_auto(false);
-            return;
-        }
-        break;
-    }
-    case AUTO_STATE_ARMING: {
-        g.thr_pct = 0;
-        neutral_attitude();
-
-        fc_command_status_t st = {};
-        unlock();
-        fc_command_centre_get_status(&st);
-        if (!lock_ms(30)) return;
-        if (!g.session_active || g.state != AUTO_STATE_ARMING) break;
-
-        if (!fc_mode_is_stabilize(st)) {
-            if (!g.mode_confirm_start_ms) g.mode_confirm_start_ms = t_ms;
-            set_status("Armed state blocked — waiting for STABILIZE");
-            request_stabilize_if_due(t_ms);
-            if ((uint32_t)(t_ms - g.mode_confirm_start_ms) >=
-                kModeConfirmTimeoutMs) {
-                const bool was_armed = st.fc_armed;
-                g.session_active = false;
-                g.streaming = false;
-                g.thr_pct = 0;
-                enter_state(AUTO_STATE_IDLE,
-                            "STABILIZE not confirmed — AUTO aborted");
-                unlock();
-                if (was_armed) (void)fc_mavlink_disarm();
-                (void)fc_command_centre_set_auto(false);
-                return;
-            }
+            set_status("PILOT paused — FC must report STABILIZE");
             break;
         }
-        g.mode_confirm_start_ms = 0;
-        g.mode_request_ms = 0;
-
-        if (!g.arm_sent) {
-            if (!fc_mavlink_arm(true)) {
-                if ((t_ms - g.state_enter_ms) > 4000) {
-                    enter_state(AUTO_STATE_IDLE, "Arm send failed");
-                    g.session_active = false;
-                    g.streaming = false;
-                    unlock();
-                    (void)fc_command_centre_set_auto(false);
-                    return;
-                }
-                break;
-            }
-            g.arm_sent = true;
-            g.arm_sent_ms = t_ms;
-            set_status("Arm command sent");
-        }
-        if (st.fc_armed && fc_mode_is_stabilize(st)) {
-            // Both mode and arming are heartbeat-confirmed before throttle can rise.
-            enter_state(AUTO_STATE_GENTLE_LIFTOFF_IMU,
-                        "STABILIZE confirmed + armed — IMU climb est. ~25 cm");
-        } else if ((t_ms - g.state_enter_ms) > 5000) {
-            enter_state(AUTO_STATE_IDLE, "Arm timeout");
-            g.session_active = false;
-            g.streaming = false;
-            unlock();
-            (void)fc_command_centre_set_auto(false);
-            return;
-        }
-        break;
-    }
-    case AUTO_STATE_GENTLE_LIFTOFF_IMU: {
-        // Initial phase: ignore laser height and green X/Y for control.
-        // Neutral R/P/Y — ArduPilot STABILIZE holds attitude; IMU guides ascent.
-        neutral_attitude();
-
-        if (!have_imu) {
-            if (!g.imu_stale_ms) g.imu_stale_ms = t_ms;
-            if ((t_ms - g.imu_stale_ms) >= kRequiredTelemPersistMs) {
-                enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                            "IMU telemetry stale — landing");
-                break;
-            }
+        g.streaming = g.pilot_connected;
+        g.roll_pwm = g.pilot_roll_pwm;
+        g.pitch_pwm = g.pilot_pitch_pwm;
+        g.yaw_pwm = g.pilot_yaw_pwm;
+        g.thr_pct = g.pilot_thr_pct;
+        if (compute_tracking_ready_unlocked()) {
+            set_status("PILOT STABILIZE — green + laser ready (sticks neutral)");
+        } else if (!g.pilot_sticks_neutral) {
+            set_status("PILOT STABILIZE — center sticks to allow tracking");
         } else {
-            g.imu_stale_ms = 0;
-        }
-
-        // Short-horizon climb estimate after liftoff (IMU vz∫dt).
-        // Estimate only — not measured/guaranteed AGL; laser unused until post-hold.
-        // No VFR/baro/GPS height substitution.
-        update_initial_height_estimate(dt, have_imu);
-        const bool near_25cm_est =
-            g.imu_liftoff &&
-            g.rel_h_cm >= (kInitialHoverCm - kInitialHoverTolCm);
-
-        // Extremely slow bounded ramp until ~25 cm estimate cue, then freeze thr.
-        if (!near_25cm_est && g.thr_pct < kLiftoffThrMaxPct &&
-            (t_ms - g.liftoff_ramp_ms) >= kLiftoffThrRampPeriodMs) {
-            g.liftoff_ramp_ms = t_ms;
-            g.thr_pct = (uint16_t)(g.thr_pct + kLiftoffThrRampStep);
-            if (g.thr_pct > kLiftoffThrMaxPct) g.thr_pct = kLiftoffThrMaxPct;
-        }
-
-        if (g.thr_pct >= kLiftoffThrMaxPct && !g.imu_liftoff) {
-            if (!g.liftoff_cap_ms) g.liftoff_cap_ms = t_ms;
-            if ((uint32_t)(t_ms - g.liftoff_cap_ms) >=
-                kLiftoffCapConfirmMs) {
-                enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                            "Throttle cap reached without liftoff — landing");
-                break;
-            }
-        } else {
-            g.liftoff_cap_ms = 0;
-        }
-
-        if (!g.imu_liftoff) {
-            // C2: vibration is logged only — never sufficient for liftoff.
-            // Secondary cue is IMU az delta only (no VFR climb).
-            const bool thr_ready = g.thr_pct >= kLiftoffThrMinDetectPct;
-            const bool primary = have_imu && (g.imu_vz_est > kImuVzLiftMps);
-            const bool secondary = have_imu && (az_d > kLiftoffAzDeltaMg);
-            bool score = thr_ready && primary && secondary;
-
-            fc_mav_extended_sys_state_t ext = {};
-            if (fc_mavlink_get_extended_sys_state(&ext)) {
-                if (ext.landed_state == MAV_LANDED_STATE_ON_GROUND) {
-                    score = false; // still reported on ground — do not confirm
-                }
-            }
-
-            if (score) {
-                g.liftoff_score_streak++;
-            } else {
-                g.liftoff_score_streak = 0;
-            }
-
-            if (g.liftoff_score_streak >= kLiftoffConfirmTicks) {
-                g.imu_liftoff = true;
-                g.liftoff_detect_ms = t_ms;
-                g.rel_h_active = true;
-                g.rel_h_cm = 0;
-                ESP_LOGW(TAG,
-                         "Liftoff CONFIRMED thr=%u vz=%.2f az_d=%.0f "
-                         "vib=%.0f(ignored_alone) → IMU est. climb toward %.0f cm",
-                         (unsigned)g.thr_pct,
-                         (double)g.imu_vz_est, (double)az_d,
-                         (double)vib, (double)kInitialHoverCm);
-                set_status("Liftoff — slow IMU climb est. toward ~25 cm");
-            }
-        } else {
-            // Continue slow climb until short-horizon estimate ~25 cm + IMU |vz| quiet.
-            // Do not use laser/green/VFR here. Estimate is not guaranteed AGL.
-            const bool imu_vz_quiet = have_imu &&
-                                     fabsf(g.imu_vz_est) <= kHoverVzStableMps;
-            if (near_25cm_est && imu_vz_quiet) {
-                ESP_LOGW(TAG,
-                         "Initial hover cue (IMU est) rel_h=%.1f cm thr=%u → HOVER_SETTLE",
-                         (double)g.rel_h_cm, (unsigned)g.thr_pct);
-                enter_state(AUTO_STATE_HOVER_SETTLE,
-                            "IMU est. ~25 cm cue — settling (not measured AGL)");
-                break;
-            }
-            set_status(near_25cm_est
-                           ? "Near IMU est. ~25 cm — waiting IMU vz quiet"
-                           : "IMU climb estimate toward ~25 cm");
-        }
-
-        if ((t_ms - g.state_enter_ms) > kLiftoffMaxMs) {
-            enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                        g.imu_liftoff ? "Ascent estimate timeout — landing"
-                                      : "Liftoff undetected timeout");
-        }
-        break;
-    }
-    case AUTO_STATE_HOVER_SETTLE: {
-        // Hold thr + neutral R/P; no laser/green/VFR control.
-        // Learn hover when short-horizon IMU |vz| stays quiet (estimate, not AGL).
-        neutral_attitude();
-        g.streaming = true;
-
-        (void)az_d;
-        (void)vib;
-        if (!have_imu) {
-            if (!g.imu_stale_ms) g.imu_stale_ms = t_ms;
-            if ((t_ms - g.imu_stale_ms) >= kRequiredTelemPersistMs) {
-                enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                            "IMU telemetry stale during settle — landing");
-                break;
-            }
-            g.hover_stable_ms = 0;
-            set_status("Hover settle — waiting fresh IMU");
-        } else {
-            g.imu_stale_ms = 0;
-            // Keep integrating short-horizon estimate while settling (still not AGL).
-            update_initial_height_estimate(dt, have_imu);
-            const uint32_t dt_ms =
-                (dt > 0.0f) ? (uint32_t)(dt * 1000.0f + 0.5f) : 50u;
-            const bool imu_vz_quiet = fabsf(g.imu_vz_est) <= kHoverVzStableMps;
-            if (imu_vz_quiet) {
-                g.hover_stable_ms += dt_ms;
-            } else {
-                g.hover_stable_ms = 0;
-            }
-            set_status(imu_vz_quiet
-                           ? "Hover settle (IMU est.) — vz quiet"
-                           : "Hover settle — waiting IMU vz quiet");
-        }
-
-        if (have_imu && g.hover_stable_ms >= kHoverStableMs) {
-            g.hover_thr_pct = clampf((float)g.thr_pct, 0.0f, (float)kLiftoffThrMaxPct);
-            g.hover_learned = true;
-            g.hover_settling = false;
-            ESP_LOGW(TAG,
-                     "Hover LEARNED thr=%u est_rel_h=%.1f cm imu_vz=%.3f stable_ms=%u",
-                     (unsigned)g.thr_pct, (double)g.rel_h_cm, (double)g.imu_vz_est,
-                     (unsigned)g.hover_stable_ms);
-            enter_state(AUTO_STATE_EXPOSURE_WAIT_5S,
-                        "Hover learned — exposure hold 5s (no laser/vision)");
-            break;
-        }
-
-        if ((t_ms - g.state_enter_ms) > kHoverSettleMaxMs) {
-            ESP_LOGE(TAG,
-                     "Hover settle timeout (imu=%d stable_ms=%u) — landing",
-                     (int)have_imu, (unsigned)g.hover_stable_ms);
-            enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                        "Hover unsettled timeout — IMU vz not quiet");
+            set_status("PILOT STABILIZE — hold over target for green + laser");
         }
         break;
     }
     case AUTO_STATE_EXPOSURE_WAIT_5S: {
-        // 5 s exposure hold: ignore laser and green X/Y for control.
-        // Keep learned hover throttle steady (no VFR/baro AGL trim); the IMU
-        // acceleration guard runs once before this state handler each tick.
-        neutral_attitude();
+        g.owner = AUTO_OWNER_TRACKING;
         g.streaming = true;
-        if (!g.hover_learned) {
-            enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                        "Exposure without learned hover");
-            break;
-        }
-        g.thr_pct =
-            (uint16_t)clampf(g.hover_thr_pct, 0.0f, (float)kLiftoffThrMaxPct);
-        (void)az_d;
-        (void)vib;
-        if (!have_imu) {
-            if (!g.imu_stale_ms) g.imu_stale_ms = t_ms;
-            if ((t_ms - g.imu_stale_ms) >= kRequiredTelemPersistMs) {
-                enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                            "IMU telemetry stale during exposure — landing");
-                break;
-            }
-        } else {
-            g.imu_stale_ms = 0;
-            update_initial_height_estimate(dt, true);
-        }
+        neutral_attitude();
+        g.thr_pct = (uint16_t)clampf(g.hover_thr_pct, 0.0f, (float)kHeightThrMaxPct);
         {
             const uint32_t elapsed = t_ms - g.exposure_start_ms;
             const uint32_t left =
                 (elapsed < kExposureWaitMs) ? (kExposureWaitMs - elapsed) : 0;
             char buf[96];
             snprintf(buf, sizeof(buf),
-                     "Exposure hold %u.%us left (no laser/vision control)",
+                     "Exposure settle %u.%us left (move sticks for PILOT)",
                      (unsigned)(left / 1000u),
                      (unsigned)((left % 1000u) / 100u));
             set_status(buf);
         }
         if ((t_ms - g.exposure_start_ms) >= kExposureWaitMs) {
-            g.rel_h_active = false; // laser height takes over after this
-            enter_state(AUTO_STATE_SENSOR_ACQUISITION,
-                        "Hold done — laser 350 mm + green centre track");
-        }
-        break;
-    }
-    case AUTO_STATE_SENSOR_ACQUISITION: {
-        // Post-hold: engage trusted laser height + look for green (visual track).
-        neutral_attitude();
-        set_status("Acquiring trusted laser + green (relative track, STABILIZE)");
-        if (laser_ok) {
-            g.thr_pct = (uint16_t)clampf(height_pid_thr(dt, true), 0, kHeightThrMaxPct);
-        } else {
-            g.thr_pct = (uint16_t)clampf(g.hover_thr_pct, 0, kLiftoffThrMaxPct);
-            pid_reset(&g.pid_height);
-        }
-        if (g.laser_ok_streak >= kLaserReliableFrames &&
-            g.green_ok_streak >= kGreenReliableFrames) {
-            enter_state(AUTO_STATE_ACTIVE_VISUAL_TRACKING,
-                        "Laser+green OK — relative object-centre track (STABILIZE)");
-        } else if ((t_ms - g.state_enter_ms) > kSensorAcquireMs) {
-            if (g.laser_ok_streak >= kLaserReliableFrames) {
+            if (g.laser_ok_streak >= kLaserReliableFrames &&
+                g.green_ok_streak >= kGreenReliableFrames) {
+                enter_state(AUTO_STATE_ACTIVE_VISUAL_TRACKING,
+                            "Tracking active — green centre + laser 400 mm (STABILIZE)");
+            } else if (g.laser_ok_streak >= kLaserReliableFrames) {
                 enter_state(AUTO_STATE_TARGET_RECOVERY_20S,
-                            "Laser OK, green missing — 20s recovery");
+                            "Exposure done — laser OK, awaiting green (20 s)");
             } else {
-                enter_state(AUTO_STATE_CONTROLLED_LANDING, "Laser acquisition failed");
+                enter_state(AUTO_STATE_CONTROLLED_LANDING,
+                            "Laser height lost during exposure settle");
             }
         }
         break;
     }
     case AUTO_STATE_ACTIVE_VISUAL_TRACKING: {
-        // Relative visual tracking + laser height under STABILIZE (not world XY hold).
-        set_status("Object-centre track + laser 350 mm (STABILIZE lean)");
+        g.owner = AUTO_OWNER_TRACKING;
+        g.streaming = true;
+        set_status("TRACKING — green centre + laser 400 mm (STABILIZE)");
         if (!laser_ok) {
             pid_reset(&g.pid_height);
-            // hold thr — no increase; freshness already gated by laser_ok
         } else {
             g.thr_pct = (uint16_t)clampf(height_pid_thr(dt, true), 0, kHeightThrMaxPct);
             g.hover_thr_pct = 0.98f * g.hover_thr_pct + 0.02f * (float)g.thr_pct;
         }
-        // H5: require consecutive misses before recovery.
         if (g.green_miss_streak >= kGreenMissFrames) {
-            enter_state(AUTO_STATE_TARGET_RECOVERY_20S, "Green lost — recovery hold");
+            enter_state(AUTO_STATE_TARGET_RECOVERY_20S, "Green lost — 20 s recovery hold");
             break;
         }
         if (green_ok) {
             visual_pid_update((float)det.green_x - kDesX,
                               (float)det.green_y - kDesY, dt, true);
         } else {
-            // Brief miss: neutralize visual sticks; keep height path above.
             pid_reset(&g.pid_roll);
             pid_reset(&g.pid_pitch);
             neutral_attitude();
@@ -1678,8 +1637,8 @@ extern "C" void auto_flight_tick(uint32_t t_ms)
         break;
     }
     case AUTO_STATE_TARGET_RECOVERY_20S: {
-        // Level/neutral sticks + trusted laser height under STABILIZE (no XY hold).
-        // No visual R/P; no accel XY integration.
+        g.owner = AUTO_OWNER_TRACKING;
+        g.streaming = true;
         neutral_attitude();
         {
             const uint32_t elapsed = t_ms - g.state_enter_ms;
@@ -1687,51 +1646,46 @@ extern "C" void auto_flight_tick(uint32_t t_ms)
                 (elapsed < kGreenRecoverMs) ? (kGreenRecoverMs - elapsed) : 0;
             char buf[96];
             snprintf(buf, sizeof(buf),
-                     "Green recovery %us — level+laser (track paused)",
+                     "Green recovery %us — level + laser 400 mm (move sticks for PILOT)",
                      (unsigned)((left + 999u) / 1000u));
             set_status(buf);
         }
         if (laser_ok) {
             g.thr_pct = (uint16_t)clampf(height_pid_thr(dt, true), 0, kHeightThrMaxPct);
         } else {
-            // Laser stale/untrusted — hold thr, do not invent height.
             pid_reset(&g.pid_height);
         }
         if (g.green_ok_streak >= kGreenReliableFrames && laser_ok) {
-            enter_state(AUTO_STATE_ACTIVE_VISUAL_TRACKING, "Green reacquired");
+            enter_state(AUTO_STATE_ACTIVE_VISUAL_TRACKING, "Green reacquired — tracking");
             break;
         }
         if ((t_ms - g.state_enter_ms) >= kGreenRecoverMs) {
             enter_state(AUTO_STATE_CONTROLLED_LANDING,
-                        "Green recovery 20s timeout — landing");
+                        "Green recovery 20 s timeout — landing");
         }
         break;
     }
     case AUTO_STATE_CONTROLLED_LANDING: {
+        g.owner = AUTO_OWNER_TRACKING;
+        g.streaming = true;
         neutral_attitude();
-        // M6: use trusted laser to shape descent; never increase thr; bounded step.
         if (laser_ok && g.height_filt_valid) {
-            // Soft target thr decreases with height; always step toward it or lower.
             const float soft = clampf(g.height_filt_cm * 3.0f, 0.0f,
                                       (float)kHeightThrMaxPct);
-            uint16_t want = (uint16_t)soft;
+            const uint16_t want = (uint16_t)soft;
             if (g.thr_pct > want) {
-                const uint16_t step = kLandThrStepPerTick;
-                g.thr_pct = (g.thr_pct > want + step) ? (uint16_t)(g.thr_pct - step) : want;
+                g.thr_pct = (g.thr_pct > want + kLandThrStepPerTick)
+                                ? (uint16_t)(g.thr_pct - kLandThrStepPerTick)
+                                : want;
             } else if (g.thr_pct > 0) {
-                // Already at/below soft target — continue gentle reduce.
-                if (g.thr_pct > kLandThrStepPerTick) {
-                    g.thr_pct = (uint16_t)(g.thr_pct - kLandThrStepPerTick);
-                } else {
-                    g.thr_pct = 0;
-                }
+                g.thr_pct = (g.thr_pct > kLandThrStepPerTick)
+                                ? (uint16_t)(g.thr_pct - kLandThrStepPerTick)
+                                : 0;
             }
         } else {
-            if (g.thr_pct > kLandThrStepPerTick) {
-                g.thr_pct = (uint16_t)(g.thr_pct - kLandThrStepPerTick);
-            } else {
-                g.thr_pct = 0;
-            }
+            g.thr_pct = (g.thr_pct > kLandThrStepPerTick)
+                            ? (uint16_t)(g.thr_pct - kLandThrStepPerTick)
+                            : 0;
         }
 
         if (touchdown_confirmed(laser_ok, laser_ok ? h_cm : 999.0f)) {
@@ -1762,10 +1716,7 @@ extern "C" void auto_flight_tick(uint32_t t_ms)
             }
             break;
         }
-        // Use a fresh clock read: this state may have been entered earlier in
-        // this same tick, after t_ms was sampled. Subtracting that older tick
-        // from the newer state_enter_ms underflows uint32_t and expires at once.
-        if ((uint32_t)(now_ms() - g.state_enter_ms) > kLandMaxMs) {
+        if ((t_ms - g.state_enter_ms) > kLandMaxMs) {
             enter_state(AUTO_STATE_LANDING_UNCONFIRMED,
                         "Landing unconfirmed — use Emergency Disarm if needed");
         }
@@ -1804,17 +1755,16 @@ extern "C" void auto_flight_tick(uint32_t t_ms)
         break;
     }
     case AUTO_STATE_DISARMED: {
-        clear_control_outputs();
         g.session_active = false;
-        unlock();
-        (void)fc_command_centre_set_auto(false);
-        if (!lock_ms(30)) return;
-        enter_state(AUTO_STATE_IDLE, "AUTO complete");
+        clear_control_outputs();
+        if ((t_ms - g.state_enter_ms) > 1000) {
+            enter_state(AUTO_STATE_IDLE, "Landing complete — idle");
+            unlock();
+            (void)fc_command_centre_set_auto(false);
+            return;
+        }
         break;
     }
-    case AUTO_STATE_LINK_LOSS_ABORT:
-    case AUTO_STATE_EMERGENCY_STOP:
-    case AUTO_STATE_IDLE:
     default:
         break;
     }

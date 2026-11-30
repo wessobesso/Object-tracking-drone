@@ -39,6 +39,9 @@ int cycle_motor = 0;
 // When false, ESP32 stops TX heartbeats so ArduPilot FS_GCS_* can engage.
 // Never auto-DISARM from link loss while (last-known) armed / airborne.
 bool gcs_heartbeat_tx_enabled = true;
+// Separate inhibit for armed pilot USB/browser controller loss while UART telemetry stays up.
+// Cleared when the user explicitly clears the link-loss safety latch.
+bool pilot_link_loss_hb_inhibit = false;
 
 // Keep PreArm / arm-failure text visible instead of overwriting with idle hints.
 uint32_t status_pin_until_ms = 0;
@@ -430,7 +433,17 @@ void service_task(void *)
         fc_mavlink_poll();
 
         const uint32_t t = now_ms();
-        if (gcs_heartbeat_tx_enabled &&
+        const bool want_hb_inhibit = auto_flight_hb_inhibit_requested();
+        if (want_hb_inhibit && !pilot_link_loss_hb_inhibit) {
+            pilot_link_loss_hb_inhibit = true;
+            ESP_LOGE(TAG,
+                     "Pilot link-loss LAND fallback active — GCS heartbeat TX stopped "
+                     "(UART telemetry kept up; FC failsafe depends on FC FS_GCS params)");
+        } else if (!want_hb_inhibit && pilot_link_loss_hb_inhibit) {
+            pilot_link_loss_hb_inhibit = false;
+            ESP_LOGW(TAG, "Pilot link-loss HB inhibit cleared — GCS heartbeat TX resumed");
+        }
+        if (gcs_heartbeat_tx_enabled && !pilot_link_loss_hb_inhibit &&
             (t - last_hb_tx >= (uint32_t)kHeartbeatPeriodMs)) {
             fc_mavlink_send_heartbeat();
             last_hb_tx = t;
@@ -607,13 +620,16 @@ void service_task(void *)
             send_rc_override_now(armed, send_thr);
             last_rc_tx = t;
         } else if (!auto_on && !flight_on) {
-            // C3: do NOT advance thr-producing AUTO states without a link.
-            // Only tick non-producing latch/abort/unconfirmed-land status paths.
-            if (auto_flight_emergency_latched() || auto_flight_link_loss_latched()) {
-                auto_flight_tick(t);
-            } else if (auto_flight_session_active()) {
+            // Keep live green/laser readiness and latch states fresh without sending RC overrides.
+            if (auto_flight_session_active() &&
+                !auto_flight_emergency_latched() &&
+                !auto_flight_link_loss_latched()) {
                 // Session flagged active but no link/auto_enabled — force abort.
                 auto_flight_on_link_lost();
+            }
+            if ((t - last_rc_tx) >= (uint32_t)kRcOverridePeriodMs) {
+                auto_flight_tick(t);
+                last_rc_tx = t;
             }
         }
 
@@ -947,42 +963,71 @@ extern "C" bool fc_command_centre_set_auto(bool enable)
             xSemaphoreGive(state_mutex);
             return false;
         }
+        if (strcmp(state.flight_mode, "STABILIZE") != 0) {
+            set_status_text("FC must report STABILIZE");
+            xSemaphoreGive(state_mutex);
+            return false;
+        }
+        const bool was_armed = state.fc_armed;
         state.auto_enabled = true;
-        commanded_throttle_pct = 0;
-        state.throttle_pct = 0;
-        slewed_throttle_pwm = FC_RC_THR_ZERO;
-        set_status_text("AUTO session — STABILIZE");
+        if (!was_armed) {
+            commanded_throttle_pct = 0;
+            state.throttle_pct = 0;
+            slewed_throttle_pwm = FC_RC_THR_ZERO;
+        }
+        set_status_text("Tracking / Pilot RC — STABILIZE");
         xSemaphoreGive(state_mutex);
 
-        cut_flight_inputs();
-        if (!fc_mavlink_set_mode_stabilize()) {
-            if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                state.auto_enabled = false;
-                set_status_text("AUTO STABILIZE send failed");
-                xSemaphoreGive(state_mutex);
-            }
-            return false;
+        if (!was_armed) {
+            cut_flight_inputs();
         }
         (void)fc_mavlink_request_attitude(100000);
         (void)fc_mavlink_request_scaled_imu(50000);
         (void)fc_mavlink_request_extended_sys_state(200000);
         (void)fc_mavlink_request_sys_status(500000);
         (void)fc_mavlink_request_servo_output_raw(100000);
-        ESP_LOGW(TAG, "AUTO session ON — RC_CHANNELS_OVERRIDE owned by auto_flight");
+        ESP_LOGW(TAG, "AUTO/PILOT session ON (verified STABILIZE) — single RC_CHANNELS_OVERRIDE path");
         return true;
     }
 
+    const bool link_loss_abort = auto_flight_link_loss_latched();
+    const bool hb_inhibit = auto_flight_hb_inhibit_requested();
+    bool release_override = false;
+    bool was_armed = false;
     if (xSemaphoreTake(state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         state.auto_enabled = false;
         commanded_throttle_pct = 0;
         state.throttle_pct = 0;
         slewed_throttle_pwm = FC_RC_THR_ZERO;
-        set_status_text("AUTO session ended");
+        release_override = state.fc_connected && !state.flight_enabled;
+        was_armed = state.fc_armed;
+        if (link_loss_abort && was_armed) {
+            if (hb_inhibit) {
+                pilot_link_loss_hb_inhibit = true;
+                set_status_text("Pilot link lost — LAND fallback: RC released, GCS HB stopped");
+            } else {
+                set_status_text("Pilot link lost while armed — RC released, requesting FC LAND");
+            }
+        } else {
+            set_status_text("AUTO session ended");
+        }
         xSemaphoreGive(state_mutex);
     } else {
         state.auto_enabled = false;
+        if (hb_inhibit) {
+            pilot_link_loss_hb_inhibit = true;
+        }
     }
-    ESP_LOGW(TAG, "AUTO session OFF");
+    if (release_override) {
+        (void)fc_mavlink_rc_override(0, 0, 0, 0);
+    }
+    if (link_loss_abort && was_armed) {
+        ESP_LOGW(TAG,
+                 "Armed pilot controller loss — RC overrides released (hb_inhibit=%d; FC LAND requested)",
+                 (int)hb_inhibit);
+    } else {
+        ESP_LOGW(TAG, "AUTO session OFF (RC override released; GCS HB continues)");
+    }
     return true;
 }
 
