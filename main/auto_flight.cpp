@@ -1032,9 +1032,8 @@ extern "C" bool auto_flight_set_pilot_input(bool connected,
             (void)fc_command_centre_set_auto(false);
             if (armed && !fc_mavlink_set_mode_land()) {
                 if (lock_ms(40)) {
-                    g.land_failsafe_pending = false;
                     g.land_failsafe_fallback = true;
-                    set_status("Controller disconnected (LATCHED) — LAND TX failed; RC released & GCS HB stopped");
+                    set_status("Controller disconnected (LATCHED) — LAND TX failed; retrying LAND with RC released");
                     unlock();
                 }
             }
@@ -1399,9 +1398,8 @@ extern "C" void auto_flight_tick(uint32_t t_ms)
             (void)fc_command_centre_set_auto(false);
             if (armed && !fc_mavlink_set_mode_land()) {
                 if (lock_ms(40)) {
-                    g.land_failsafe_pending = false;
                     g.land_failsafe_fallback = true;
-                    set_status("Pilot timeout (LATCHED) — LAND TX failed; RC released & GCS HB stopped");
+                    set_status("Pilot timeout (LATCHED) — LAND TX failed; retrying LAND with RC released");
                     unlock();
                 }
             }
@@ -1452,24 +1450,32 @@ extern "C" void auto_flight_tick(uint32_t t_ms)
             if (g.land_failsafe_pending) {
                 g.land_failsafe_pending = false;
             }
-        } else if (g.land_failsafe_pending &&
-                   (uint32_t)(t_ms - g.land_failsafe_start_ms) >= kLandModeConfirmMs) {
-            g.land_failsafe_pending = false;
-            g.land_failsafe_fallback = true;
-            set_status("Pilot link lost (LATCHED) — LAND unconfirmed; RC released & GCS HB stopped");
-            ESP_LOGE(TAG,
-                     "Armed pilot link-loss: FC LAND not confirmed within %u ms — fallback active "
-                     "(RC released & GCS HB stopped; never disarming in flight)",
-                     (unsigned)kLandModeConfirmMs);
-        } else if (g.land_failsafe_pending &&
-                   (uint32_t)(t_ms - g.land_failsafe_last_tx_ms) >= kLandModeRetryMs) {
+        } else {
+            // Keep trying until telemetry confirms LAND. The fallback also
+            // inhibits GCS heartbeats, but must not stop command retries: a
+            // missed initial release/mode packet must not leave old pilot RC
+            // values latched at the FC.
+            if (g.land_failsafe_pending && !g.land_failsafe_fallback &&
+                (uint32_t)(t_ms - g.land_failsafe_start_ms) >= kLandModeConfirmMs) {
+                g.land_failsafe_fallback = true;
+                set_status("Pilot link lost (LATCHED) — LAND unconfirmed; retrying LAND, FC GCS failsafe fallback active");
+                ESP_LOGE(TAG,
+                         "Armed pilot link-loss: FC LAND not confirmed within %u ms — continuing LAND retries; "
+                         "GCS heartbeat fallback active",
+                         (unsigned)kLandModeConfirmMs);
+            }
+            if (!g.land_failsafe_pending ||
+                (uint32_t)(t_ms - g.land_failsafe_last_tx_ms) < kLandModeRetryMs) {
+                unlock();
+                return;
+            }
             g.land_failsafe_last_tx_ms = t_ms;
             unlock();
+            (void)fc_mavlink_rc_override(0, 0, 0, 0);
             if (!fc_mavlink_set_mode_land()) {
                 if (lock_ms(30)) {
-                    g.land_failsafe_pending = false;
                     g.land_failsafe_fallback = true;
-                    set_status("Pilot link lost (LATCHED) — LAND retry TX failed; RC released & GCS HB stopped");
+                    set_status("Pilot link lost (LATCHED) — LAND retry TX failed; continuing retries with RC released");
                     unlock();
                 }
             }

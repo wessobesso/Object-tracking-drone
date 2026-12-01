@@ -999,7 +999,10 @@ extern "C" bool fc_command_centre_set_auto(bool enable)
         commanded_throttle_pct = 0;
         state.throttle_pct = 0;
         slewed_throttle_pwm = FC_RC_THR_ZERO;
-        release_override = state.fc_connected && !state.flight_enabled;
+        // A lost PILOT stream must always release its RC override, even if a
+        // stale legacy flight flag remains set. Otherwise the FC can keep
+        // applying the last pilot command while the LAND request is in flight.
+        release_override = state.fc_connected && (link_loss_abort || !state.flight_enabled);
         was_armed = state.fc_armed;
         if (link_loss_abort && was_armed) {
             if (hb_inhibit) {

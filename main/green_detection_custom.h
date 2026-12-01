@@ -144,20 +144,14 @@ static inline Config defaultConfig() {
     // Dim green keeps a saturation floor of 70 so gray background stays out.
     // Bright green may be paler: a laser highlight on the object drops
     // saturation without leaving the green hue. That case is handled below.
-    // baseline_mm / laser_angle_deg: LEGACY Config values for
-    // LASER_HEIGHT_ORIGINAL only (effective B=100.4 ≈ 90*300/269, phi=5.14°).
-    // Active height uses LASER_HEIGHT_CORRECTED: mechanical B=90 mm and
-    // phi_eff≈10.763° (see laserDistanceMmCorrected). Keep these fields for
-    // the restorable original equation; do not treat them as current geometry.
-    // A centered dot under the legacy pair is B / tan(5.14 deg) ≈ 1116 mm.
-    // In the live image that inward axis runs vertically: closer moves the
-    // dot down. The horizontal coordinate barely moves.
-    // focal_length_mm: 1.40 mm. The KLT-VM01-GC0308 V1.2 sheet prints both
-    // EFL 1.75 mm and HFOV 75.6 deg on a 640x480 sensor. Those two do not
-    // agree: 1.75 mm on 3.4 um pixels is a 63.7 deg horizontal field, and
-    // that field sweeps the dot most of the way across this frame between
-    // 1 m and close to the ground. The printed field angle is the image
-    // scale, so f = (320 * 0.0034) / tan(75.6/2) = 1.40 mm.
+    // baseline_mm / laser_angle_deg / focal_length_mm: LEGACY Config values for
+    // LASER_HEIGHT_ORIGINAL only (effective B=100.4 ≈ 90*300/269, phi=5.14°,
+    // f=1.40 mm). Active height uses LASER_HEIGHT_CORRECTED: physical B=90 mm,
+    // datasheet EFL f=1.75 mm (75.6° on 640x480@3.4um is DFOV=75.7°, not HFOV),
+    // and physical mount angle phi (see laserDistanceMmCorrected). Keep these
+    // Config fields unchanged so the restorable original equation stays exact.
+    // In the live image the inward axis runs vertically: closer moves the dot
+    // down (+y). The horizontal coordinate barely moves.
     // pixel_size_mm: 0.0034 mm, from the GalaxyCore GC0308 datasheet.
     // Laser: keep S max high enough that a pink halo (S>=45) can still sit
     // inside the white component for chromatic support. V min is strict so
@@ -1059,11 +1053,16 @@ static inline void mergeGreenFragments(Result &r) {
 // Sign: closer range increases image Y ("down"), so +y_down adds to tan(phi).
 // Distortion: none applied — no cameraMatrix / distCoeffs in this project.
 //
-// Lens model (from defaultConfig / KLT-VM01-GC0308 notes; do not invent):
-//   f = 1.40 mm  (HFOV 75.6° on 640×480, p=3.4 µm → f=(320*p)/tan(37.8°))
-//   p = 0.0034 mm (GC0308 datasheet)
-//   k = 3        (CIF≈2/3 sensor then detect SAMPLE_STEP 2)
-// Sheet also prints EFL 1.75 mm; active image-scale cal in source is 1.40 mm.
+// Lens & sampling model (verified against KLT-VM01-GC0308 + gc0308.c + sdkconfig):
+//   f = 1.75 mm   (printed EFL; 640×480 @ 3.4 µm half-diagonal is 400*0.0034=1.36 mm
+//                  → DFOV = 2*atan(1.36/1.75) = 75.7° matching printed 75.6° FOV;
+//                  the older 1.40 mm value treated DFOV as HFOV → exact 4/5 error)
+//   p = 0.0034 mm (GC0308 datasheet pixel pitch)
+//   k = 3.0       (CONFIG_GC_SENSOR_SUBSAMPLE_MODE=y selects 2/3 ratio on CIF 400×296:
+//                  win_h=444 rows from row_s=18 → 1.5 sensor px/CIF row; detector
+//                  SAMPLE_STEP=2 → 3.0 sensor px/sample row)
+//   cy = H/2 - 0.25 (CIF rows 0..295 center at 147.5; sample row sy is CIF row 2*sy,
+//                    so sensor vertical center is at sy = 147.5/2 = 73.75 for H=148)
 //
 // Compile-time model select:
 #ifndef LASER_HEIGHT_ORIGINAL
@@ -1127,56 +1126,42 @@ static inline float laserDistanceMmOriginal(float spot_y, int height,
     return mm;
 }
 
-// ---- CORRECTED triangulation (mechanical B + fitted phi) ------------------
-// Confirmed hardware: B = 90 mm. Mount angle differs from the nominal 5.15°.
+// ---- CORRECTED triangulation (physical B, datasheet EFL f, fitted phi) ----
+// Physical hardware parameters:
+//   B = 90.0 mm    (confirmed mechanical camera-to-laser baseline)
+//   f = 1.75 mm    (KLT-VM01-GC0308 datasheet EFL; fixes prior 1.40 mm DFOV/HFOV mixup)
+//   p = 0.0034 mm  (GC0308 sensor pixel pitch)
+//   k = 3.0        (GC0308 2/3 subsample on CIF 400×296 × detector SAMPLE_STEP=2)
+//   cy = H/2 - 0.25 (exact CIF center 147.5/2 = 73.75 sample rows for H=148)
 //
-// Field points (actual Z vs then-shipping software display, which applied the
-// legacy 448→300 scale on top of laserDistanceMmOriginal):
-//   actual 200 → display 165 ; actual 400 → 540 ; actual 500 → 851
-// Recovered sample y_down by inverting that display path, then least-squares
-// fit of phi with B=90 and the project lens (f=1.40, p=0.0034, k=3):
-//   phi_eff ≈ 10.763°
+// Why the prior B=111.40731, phi=2.891343° refit was wrong:
+//   1) Keeping f=1.40 mm (0.80× true EFL) inflated the fitted baseline by ~1.25×
+//      (90 × 1.75/1.40 = 112.5 mm ≈ 111.41 mm).
+//   2) Its phi conversion omitted the (1 - B_old/B_new)*tan(10.763°) term, writing
+//      2.891° instead of 4.973° and producing +60 mm error (460 mm at 400 mm).
 //
-// Long-range residual (post-geometry, not a re-fit of phi/B/f):
-//   Below ~500 mm the geometry reads accurately in recent physical tests.
-//   At actual 500 mm the raw triangulation reads ~520 mm; at 600 mm ~660 mm.
-//   That growth matches Z sensitivity: as the spot approaches the optical
-//   axis, small ray-angle bias (principal-point assumption, no undistort,
-//   centroid shift) maps to a large ΔZ — without requiring phi to be "wrong".
-//   A piecewise-linear residual table maps raw→true and stays identity for
-//   raw <= 500 mm so the working near/mid range is preserved.
+// Single physical mount-angle fit on the latest bench dataset (actual 190, 200,
+// 300, 400 mm; recovered sample rows 142.57, 137.11, 113.32, 99.78):
+//   Fixing B=90.0 mm and f=1.75 mm gives phi = 4.231° (single parameter),
+//   predicting 189.4, 203.0, 295.5, 398.7 mm (residuals -0.6, +3.0, -4.5, -1.3 mm;
+//   RMSE 2.82 mm) with no residual table or polynomial.
 static constexpr float kLaserBaselineMmCorrected = 90.0f;
-static constexpr float kLaserAngleDegCorrected = 10.763f;
+static constexpr float kLaserFocalLengthMmCorrected = 1.75f;
+static constexpr float kLaserAngleDegCorrected = 4.231f;
 static constexpr float kLaserSensorPixelsPerSampleY = 3.0f;
 
-// Residual table: raw triangulation mm → true mm. Sorted by raw_mm.
-// Hinge at 500 preserves identity below; 520→500 and 660→600 are the
-// long-range observations (~ not claimed exact to the millimetre).
-struct LaserHeightResidualPoint {
-    float raw_mm;
-    float true_mm;
-};
-static constexpr LaserHeightResidualPoint kLaserHeightResidualCorrected[] = {
-    {500.0f, 500.0f},
-    {520.0f, 500.0f},
-    {660.0f, 600.0f},
-};
-static constexpr unsigned kLaserHeightResidualCorrectedCount =
-    sizeof(kLaserHeightResidualCorrected) /
-    sizeof(kLaserHeightResidualCorrected[0]);
-// Validated residual span ends at the last table knot (raw 660 → true 600).
-// Beyond that knot the end-segment slope is used; accuracy is unclaimed.
-
-// Pure geometry (no residual). Kept intact and callable for tests / audit.
+// Pure physical triangulation geometry (no empirical table or polynomial).
 static inline float laserDistanceMmCorrectedGeometry(float spot_y, int height,
                                                      const Config &cfg) {
-    if (height <= 0 || cfg.focal_length_mm <= 0.0f) return NAN;
+    if (height <= 0 || kLaserFocalLengthMmCorrected <= 0.0f) return NAN;
     if (cfg.pixel_size_mm <= 0.0f) return NAN;
     const float pi = 3.14159265358979323846f;
-    const float y_down = spot_y - ((float)height - 1.0f) * 0.5f;
+    // Sample row sy corresponds to CIF row y = 2*sy (0, 2, ..., 2*H - 2).
+    // Full CIF frame rows 0..(2*H - 1) center at (2*H - 1)/2, which is H/2 - 0.25 in sy.
+    const float y_down = spot_y - ((float)height * 0.5f - 0.25f);
     const float tan_theta =
         y_down * kLaserSensorPixelsPerSampleY * cfg.pixel_size_mm /
-        cfg.focal_length_mm;
+        kLaserFocalLengthMmCorrected;
     const float denominator =
         tanf(kLaserAngleDegCorrected * pi / 180.0f) + tan_theta;
     if (denominator <= 1e-6f) return NAN;
@@ -1185,50 +1170,9 @@ static inline float laserDistanceMmCorrectedGeometry(float spot_y, int height,
     return mm;
 }
 
-// Piecewise-linear residual on raw Z. Identity for raw <= first hinge (500).
-// Above the last knot, continues with the end-segment slope (unvalidated).
-static inline float laserHeightApplyResidualCorrected(float raw_mm) {
-    if (!(raw_mm > 0.0f) || !isfinite(raw_mm)) return NAN;
-    if (kLaserHeightResidualCorrectedCount == 0) return raw_mm;
-
-    const LaserHeightResidualPoint &first = kLaserHeightResidualCorrected[0];
-    // Preserve accurate near/mid band: do not pull values below the hinge.
-    if (raw_mm <= first.raw_mm) return raw_mm;
-
-    const unsigned last = kLaserHeightResidualCorrectedCount - 1u;
-    if (raw_mm >= kLaserHeightResidualCorrected[last].raw_mm) {
-        if (kLaserHeightResidualCorrectedCount == 1u) {
-            return kLaserHeightResidualCorrected[0].true_mm;
-        }
-        const LaserHeightResidualPoint &a =
-            kLaserHeightResidualCorrected[last - 1u];
-        const LaserHeightResidualPoint &b = kLaserHeightResidualCorrected[last];
-        const float dm = b.raw_mm - a.raw_mm;
-        if (fabsf(dm) < 1e-3f) return b.true_mm;
-        const float t = (raw_mm - a.raw_mm) / dm;
-        return a.true_mm + t * (b.true_mm - a.true_mm);
-    }
-
-    for (unsigned i = 0; i + 1u < kLaserHeightResidualCorrectedCount; ++i) {
-        const LaserHeightResidualPoint &a = kLaserHeightResidualCorrected[i];
-        const LaserHeightResidualPoint &b = kLaserHeightResidualCorrected[i + 1u];
-        if (raw_mm >= a.raw_mm && raw_mm <= b.raw_mm) {
-            const float dm = b.raw_mm - a.raw_mm;
-            if (fabsf(dm) < 1e-3f) return a.true_mm;
-            const float t = (raw_mm - a.raw_mm) / dm;
-            return a.true_mm + t * (b.true_mm - a.true_mm);
-        }
-    }
-    return raw_mm;
-}
-
 static inline float laserDistanceMmCorrected(float spot_y, int height,
                                              const Config &cfg) {
-    const float raw = laserDistanceMmCorrectedGeometry(spot_y, height, cfg);
-    if (!isfinite(raw)) return NAN;
-    const float cal = laserHeightApplyResidualCorrected(raw);
-    if (!isfinite(cal) || cal <= 0.0f || cal >= 10000.0f) return NAN;
-    return cal;
+    return laserDistanceMmCorrectedGeometry(spot_y, height, cfg);
 }
 
 // ---- LEGACY single-point scale (archived; not the corrected geometry) -----

@@ -540,38 +540,22 @@ def fill_enclosed(
             bit_set(green_bits, i)
 
 
-def _height_residual(raw_mm: float) -> float:
-    # Mirror kLaserHeightResidualCorrected (identity below 500 mm).
-    table = [(500.0, 500.0), (520.0, 500.0), (660.0, 600.0)]
-    if not (raw_mm > 0 and math.isfinite(raw_mm)):
-        return float("nan")
-    if raw_mm <= table[0][0]:
-        return raw_mm
-    if raw_mm >= table[-1][0]:
-        (r0, t0), (r1, t1) = table[-2], table[-1]
-        return t0 + (raw_mm - r0) / (r1 - r0) * (t1 - t0)
-    for i in range(len(table) - 1):
-        (r0, t0), (r1, t1) = table[i], table[i + 1]
-        if r0 <= raw_mm <= r1:
-            return t0 + (raw_mm - r0) / (r1 - r0) * (t1 - t0)
-    return raw_mm
-
-
 def laser_distance_mm(y: float, height: int, cfg: Config) -> float:
-    # Mirror LASER_HEIGHT_CORRECTED: geometry then residual.
-    if height <= 0 or cfg.focal_length_mm <= 0.0:
+    # Mirror LASER_HEIGHT_CORRECTED (physical geometry, no residual table).
+    f_mm = 1.75
+    if height <= 0 or f_mm <= 0.0 or cfg.pixel_size_mm <= 0.0:
         return float("nan")
     b_mm = 90.0
-    phi_deg = 10.763
-    y_down = y - (float(height) - 1.0) * 0.5
-    tan_theta = y_down * 3.0 * cfg.pixel_size_mm / cfg.focal_length_mm
+    phi_deg = 4.231
+    y_down = y - (float(height) * 0.5 - 0.25)
+    tan_theta = y_down * 3.0 * cfg.pixel_size_mm / f_mm
     denom = math.tan(phi_deg * math.pi / 180.0) + tan_theta
     if denom <= 1e-6:
         return float("nan")
     mm = b_mm / denom
     if not math.isfinite(mm) or mm <= 0.0 or mm >= 10000.0:
         return float("nan")
-    return _height_residual(mm)
+    return mm
 
 
 def rnd565(s: int) -> Tuple[int, int]:
