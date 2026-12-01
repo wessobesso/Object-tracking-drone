@@ -732,7 +732,7 @@ extern "C" void app_main(void)
         ESP_LOGE("WebCam", "Live-view AP failed to start; detector will continue without Wi-Fi");
     }
     if (!fc_command_centre_start()) {
-        ESP_LOGW("FcCmd", "Flight-controller MSP link failed to start; camera UI still available");
+        ESP_LOGW("FcCmd", "Flight-controller MAVLink link failed to start; camera UI still available");
     }
     sensor_t *s = esp_camera_sensor_get();
     ESP_LOGI("CAM", "Camera sensor %2.2x %2.2x %4.4x %2.2x", s->id.MIDH, s->id.MIDL, s->id.PID, s->id.VER);

@@ -1,6 +1,8 @@
 # ESP-IDF build output
 build/
+build_*/
 managed_components/
+sdkconfig.old
 
 # Secrets and local configuration
 .env
@@ -22,11 +24,12 @@ venv/
 __pycache__/
 *.pyc
 
-# Compiled files
+# Compiled files & local captures
 *.o
+*.obj
 *.a
 *.so
 *.d
-
-build/
-build_*/
+tools/*.exe
+serial_capture_*.txt
+serial_*.flag
